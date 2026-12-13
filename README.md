@@ -1,6 +1,6 @@
 # One-armed robber cheat menu
 
-A menu for [One-armed robber](https://store.steampowered.com/app/2551020/) with god mode, see through walls, an item spawner, bodyguards and more. It looks like the game's own menus.
+A menu for [One-armed robber](https://store.steampowered.com/app/2551020/) with god mode, see through walls, an item spawner, bodyguards, a level loader and more. It looks like the game's own menus.
 
 ## Install
 
@@ -17,6 +17,8 @@ To get rid of it, run the setup again and press **Remove**.
 - Most cheats only work when you play alone or host the lobby. The host's game decides what happens.
 - Money and XP you share are saved for good, for everyone in the lobby. Only play with people who are fine with that.
 - It can't give you Heist Coins. Those are on Steam's servers.
+- The level loader takes the whole lobby along. Maps that cost Heist Coins only load if you own them.
+- If you restart *City parts*, *Casino parts*, *Club parts*, *City*, *Building site* or *Office* from the game's own menu, it may open another one of them. Load it from the Levels tab again instead.
 
 ## Updates
 

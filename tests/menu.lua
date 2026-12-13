@@ -97,7 +97,7 @@ function seen(label,exact,y) local best; for _,o in ipairs(world) do local t=raw
 function clickAt(x,y,hold) MOUSE={X=x,Y=y}; run1(); DOWN,PRESSED_ON_MENU=true,menuPanel()~=nil; for _=1,hold or 2 do run1() end; DOWN=false; run1() end
 function clickOn(o,dx) local x,y=absPos(o); if (o.slot.ax or 0)>0 then dx=0 end clickAt(x+(dx or 6),y+6) end
 function ensureOpen(v) if (menuPanel()~=nil)~=v then keys.INS(); run1(); run1(); run1() end assert((menuPanel()~=nil)==v,"menu did not "..(v and "open" or "close")) end
-TABS={"Player","Stealth","Heist","Items","NPCs","Money","Settings"}
+TABS={"Player","Stealth","Heist","Levels","Items","NPCs","Money","Settings"}
 function ensurePage(t) ensureOpen(true); clickOn((assert(seen(t,true),"tab missing "..t))); run1() end
 -- click something by its exact text on a page; with a row label, the option standing next to that label
 function pickOn(page,label,opt) ensurePage(page); local o=assert(seen(label,true),page.." has no "..label); if opt then o=assert(seen(opt,true,o.slot.py),label.." has no "..opt) end; clickOn(o); ensureOpen(false) end
@@ -130,9 +130,9 @@ clickOn((seen("25",true))); assert(grep("How many: 25"))
 -- hover explanation appears only while pointing at it
 ensurePage("Player"); assert(not seen("Space goes up")); local nc=seen("Noclip",true); local nx,ny=absPos(nc); MOUSE={X=nx+4,Y=ny+4}; run1(); run1(); assert(seen("Space goes up"),"no explanation"); MOUSE={X=5,Y=5}; run1(); run1(); assert(not seen("Space goes up"))
 -- drag by the empty part of the header; controls still line up; can't be lost off screen
-local px,py=pan.slot.px,pan.slot.py; MOUSE={X=px+760,Y=py+12}; run1(); DOWN,PRESSED_ON_MENU=true,true; run1(); run1(); MOUSE={X=px+560,Y=py+112}; run1(); run1(); DOWN=false; run1(); assert(pan.slot.px==px-200 and pan.slot.py==py+100,"drag"); ensurePage("Stealth"); assert(seen("Can't be spotted",true))
-MOUSE={X=pan.slot.px+760,Y=pan.slot.py+12}; run1(); DOWN=true; run1(); MOUSE={X=9000,Y=9000}; run1(); DOWN=false; run1(); assert(pan.slot.px<=1760 and pan.slot.py<=1040,"lost")
-MOUSE={X=pan.slot.px+760,Y=pan.slot.py+12}; run1(); DOWN=true; run1(); MOUSE={X=1200,Y=300}; run1(); DOWN=false; run1()
+local px,py=pan.slot.px,pan.slot.py; MOUSE={X=px+850,Y=py+12}; run1(); DOWN,PRESSED_ON_MENU=true,true; run1(); run1(); MOUSE={X=px+650,Y=py+112}; run1(); run1(); DOWN=false; run1(); assert(pan.slot.px==px-200 and pan.slot.py==py+100,"drag"); ensurePage("Stealth"); assert(seen("Can't be spotted",true))
+MOUSE={X=pan.slot.px+850,Y=pan.slot.py+12}; run1(); DOWN=true; run1(); MOUSE={X=9000,Y=9000}; run1(); DOWN=false; run1(); assert(pan.slot.px<=1760 and pan.slot.py<=1040,"lost")
+MOUSE={X=pan.slot.px+850,Y=pan.slot.py+12}; run1(); DOWN=true; run1(); MOUSE={X=1200,Y=300}; run1(); DOWN=false; run1()
 -- arrow keys: first press lands on the page, then move and use; running off the end turns the page both ways
 MOUSE={X=5,Y=5}; ensurePage("Stealth"); MOUSE={X=5,Y=5}; keys.DOWN_ARROW(); run1(); for _=1,3 do keys.DOWN_ARROW(); run1() end; keys.RIGHT_ARROW(); run1(); assert(grep("Freeze everyone on"),"arrow use"); keys.RIGHT_ARROW(); run1()
 for _=1,3 do keys.DOWN_ARROW(); run1() end; assert(seen("Getting in",true),"didn't reach Heist"); keys.UP_ARROW(); run1(); assert(seen("See through walls",true),"didn't go back"); keys.UP_ARROW(); run1(); keys.DOWN_ARROW(); run1()
@@ -189,7 +189,7 @@ local function fresh(note, broken)
 end
 fresh("version = 0.9.9\n"); assert(not grep("is ready")); local mine = DISK["works.txt"]; assert(mine and mine:match("^%d+%.%d+%.%d+$"), "doesn't say it works")
 fresh("version = " .. mine .. "\n"); assert(not grep("is ready")); fresh("failed = no internet\n"); assert(not grep("is ready")); fresh("off\n"); assert(not grep("is ready"))
-fresh("version = 1.0.10\n"); assert(grep("1.0.10 is ready"), "1.0.10 is newer than " .. mine)
+local ten = mine:gsub("%d+$", "10"); fresh("version = " .. ten .. "\n"); assert(grep(ten .. " is ready"), ten .. " is newer than " .. mine)
 fresh("version = 9.0.0\n", "9.0.0"); assert(not grep("is ready") and grep("9.0.0 didn't start, so this is the previous one"))
 -- a copy that was switched off by the loader does nothing any more
 fresh(nil); local oldTick, oldKey = tick, keys.INS; OARCheatMenuRun = OARCheatMenuRun + 1; ensureClosed = menuPanel() == nil; oldKey(); for _ = 1, 10 do clock = clock + 0.033; oldTick() end; assert(ensureClosed and menuPanel() == nil, "a retired copy still opens")

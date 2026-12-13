@@ -6,6 +6,7 @@
     LEFT / RIGHT    toggle / change value / run action
     F5..F9          quick toggles (see menu)
     F10             spawn the selected item
+    F1              heal, or get back up
     F2              ESP on/off
     F3              teleport to crosshair
     F4              spawn the selected NPCs
@@ -14,7 +15,7 @@
     As a client in someone else's lobby most of them will be overridden by the host.
 ]]
 
-local VERSION = "1.0.0"
+local VERSION = "1.1.0"
 
 -- If a copy of this file fails halfway, the loader starts the previous version in the same Lua
 -- engine. Whatever the failed copy had already set up must go quiet then.
@@ -118,7 +119,7 @@ local S = {
     speedIdx = 1, jumpIdx = 1,
     spawnIdx = 8, spawnCountIdx = 1, lootIdx = 1,
     reload = false, multijump = false, esp = false, lootEsp = false, timeIdx = 3,
-    share = true,
+    share = true, autoRevive = false, levelIdx = 1,
     npcIdx = 1, sideIdx = 1, npcGunIdx = 1, npcCountIdx = 2, orderIdx = 1, guardGod = false,
 }
 local SPEEDS = { 1.0, 1.5, 2.0, 3.0, 5.0 }
@@ -700,14 +701,104 @@ local function killEnemies()
     notify(n == 0 and "Nobody left to kill" or "Guards and cops killed: " .. n)
 end
 
+---------------------------------------------------------------------------
+-- Getting back up (only when this game is the host's, the others just copy it)
+--
+-- Going down empties your hands half a second later, and every 5 seconds the game checks
+-- whether everybody is down. If so it shows the game over screen, which doesn't go away
+-- again by itself.
+---------------------------------------------------------------------------
+local Revive = {}
+
+local function isHost(p)
+    local good, host = pcall(function() return p:HasAuthority() end)
+    return good and host == true
+end
+
+function Revive.friends(p) -- is anybody else here, and is one of them still standing
+    local any, standing = false, false
+    for _, o in ipairs(findAll({ "PlayerCharacter_C", "PlayerCharacter_Rain_C" })) do
+        if addr(o) ~= addr(p) then any = true; standing = standing or not o["Downed?"] end
+    end
+    return any, standing
+end
+
+function Revive.now(p)
+    p:ReviveClient() -- what the game does when a friend has picked you up
+    pcall(function() p:GiveImmunityLevel(3.0) end) -- seconds, or you're down again straight away
+    Revive.downSince = nil
+    Revive.gunAt = os.clock() + 0.7                 -- once the game has finished emptying your hands
+    Revive.watchUntil = os.clock() + 1.5
+end
+
+-- the check can come just before you're up again: take the game over screen away
+function Revive.clearGameOver(pc)
+    for _, w in ipairs(findAll({ "GameOverUI_C" })) do
+        if w:IsInViewport() then
+            w:RemoveFromParent()
+            Revive.screenGone = true
+            if UI.open then
+                Gui.took = addr(pc) -- closing the window gives the mouse back to the game
+            else
+                pc.bShowMouseCursor = false
+                StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary"):SetInputMode_GameOnly(pc)
+            end
+        end
+    end
+end
+
+function Revive.step(p, pc)
+    local now, down = os.clock(), p["Downed?"] == true
+    if down then
+        if not isHost(p) then return end
+        if not S.autoRevive then
+            -- the game only ever shows its game over screen once per level, so after taking it
+            -- away there's no restart button any more
+            if Revive.screenGone and not Revive.told then
+                Revive.told = true
+                notify("Press F1 to get back up")
+            end
+            return
+        end
+        if not Revive.downSince then
+            Revive.downSince = now
+            -- with friends around, stay down for a moment so their games notice both the fall and
+            -- getting up. When nobody is left standing that has to be quick.
+            local any, standing = Revive.friends(p)
+            Revive.wait = standing and 0.5 or any and 0.12 or 0
+            if any then pcall(function() p:ForceNetUpdate() end) end
+        end
+        if now - Revive.downSince >= Revive.wait then Revive.now(p) end
+        return
+    end
+    Revive.downSince, Revive.told = nil, nil
+    if Revive.watchUntil then
+        if now < Revive.watchUntil then try(Revive.clearGameOver, pc) else Revive.watchUntil = nil end
+    end
+    if Revive.gunAt then
+        if now >= Revive.gunAt and not p["SwitchingGun?"] then
+            Revive.gunAt = nil
+            -- slot 2 is empty hands. Leave it if you've already grabbed something yourself
+            if (Revive.slot or 2) ~= 2 and p.EquippedSlot == 2 and not ok(p.HoldingActor) then
+                pcall(function() p:SwitchGunEvent(Revive.slot) end)
+            end
+        end
+    elseif not p["SwitchingGun?"] then
+        Revive.slot = p.EquippedSlot -- what to put back in your hands
+    end
+end
+
+function Revive.forget()
+    Revive.slot, Revive.downSince, Revive.gunAt, Revive.watchUntil = nil, nil, nil, nil
+    Revive.screenGone, Revive.told = nil, nil
+end
+
 local function healSelf()
     local p = getPlayer()
     if not p then return notify("Not in a heist") end
     if p["Downed?"] then
-        -- RevivePlayer needs a friend holding the mouse button; ReviveClient is what it does at the end
-        local good, host = pcall(function() return p:HasAuthority() end)
-        if not (good and host) then return notify("You're not the host, so a friend has to pick you up") end
-        p:ReviveClient()
+        if not isHost(p) then return notify("You're not the host, so a friend has to pick you up") end
+        Revive.now(p)
         return notify("Back on your feet")
     end
     pcall(function() p.Health = p.MaxHealth end)
@@ -887,9 +978,187 @@ local function giveCash(amount) if not giftLobby(amount, 0.0) then addCash(amoun
 local function giveXP(amount)   if not giftLobby(0, amount) then addXP(amount) end end
 
 ---------------------------------------------------------------------------
--- Teleport / loot movement
+-- Level loader (host only: the host's game takes everyone along)
 ---------------------------------------------------------------------------
 local KSL = nil
+local Levels = { list = {}, groups = {}, names = {}, owned = {} }
+do
+    local H, S_, M, A = "/Game/Maps/HeistMaps/", "/Game/Maps/SetupMaps/", "/Game/Maps/", "/Game/Assets/Polygon"
+    -- name, map, the game's own entry for it. item: sold for Heist Coins, this is its Steam item.
+    -- fly: made as scenery, there's nowhere to stand when you arrive
+    -- alone: would go wrong for friends (no floor for them either, or it throws them out of the lobby)
+    local function group(title, rows)
+        local first = #Levels.list + 1
+        for _, l in ipairs(rows) do Levels.list[#Levels.list + 1] = l; Levels.names[#Levels.list] = l[1] end
+        Levels.groups[title] = { first, #Levels.list }
+    end
+    group("heists", {
+        { "Jewellery Store",      H .. "JewelleryStore",    "JewelleryStore" },
+        { "Liberty Hawk Bank",    H .. "Small_Bank",        "Small_Bank" },
+        { "Lundenburg Liquors",   H .. "Map_WineStore",     "WineShop" },
+        { "Pegasus Museum",       H .. "Museum_night",      "Museum" },
+        { "Orbital Bank",         H .. "Knightsbridge_day", "OrbitalBank" },
+        { "Mansion",              H .. "Mansion_Car",       "CarMansion" },
+        { "Postal Office",        H .. "Map_PostalOffice",  "PostOffice" },
+        { "Haunted Mansion",      H .. "Halloween_Mansion", "Halloween" },
+        { "Esco Bar",             H .. "Bar_drugs",         "EscoBar",            item = 201 },
+        { "Black Diamond Casino", H .. "Casino",            "BlackDiamondCasino", item = 200 },
+        { "FIA Offices",          H .. "CIA_Base",          "FIA",                item = 203 },
+        { "Harbour",              H .. "Map_Harbour",       "Harbour",            item = 204 },
+        { "Rodman Research",      H .. "Map_Sciencelab",    "Sciencelab",         item = 202 },
+        { "Data Center",          H .. "Map_AIDataCenter",  "Datacenter",         item = 205 },
+    })
+    group("jobs", {
+        { "Tutorial, loud",       H .. "Tutorial_Loud" },
+        { "Tutorial, quiet",      H .. "Tutorial_Stealth", alone = true },
+        { "Delivery schedule",    S_ .. "Setup_Jewellery/Map_Setup_jewellery_1" },
+    })
+    group("unfinished", {
+        { "Old bank",             M .. "Bank" },
+        { "Bank cut in half",     M .. "BankCutInHalf" },
+        { "High-rise",            M .. "HighRise" },
+        { "News station",         M .. "Map_NewsStation" },
+        { "Construction site",    S_ .. "SetupBaseMaps/Setup_ConstructionSite" },
+        { "Underground site",     S_ .. "SetupBaseMaps/Setup_UndergroundConstructionSite", fly = true, alone = true },
+        { "Military base",        S_ .. "SetupBaseMaps/Setup_MilitaryBase" },
+        { "Mail depot",           S_ .. "SetupBaseMaps/Setup_PostalOffice" },
+        { "Shady warehouse",      S_ .. "SetupBaseMaps/Setup_ShadyWarehouse" },
+        { "Small map",            M .. "Small_Map_Presset" },
+        { "Example map",          M .. "ExampleMap" },
+        { "Test map",             M .. "TestMap" },
+        { "Empty test map",       M .. "TestMap_empty" },
+        { "Job test map",         S_ .. "SetupTestMap" },
+    })
+    group("photo", {
+        { "Photo set",            M .. "ImageScene" },
+        { "Photo set, Halloween", M .. "ImageScene_Halloween" },
+        { "Photo set, outfits",   M .. "ImageScene_Skins" },
+        { "Steam picture",        M .. "SteamUpdateImage" },
+        { "TikTok set",           M .. "TikTokScene" },
+    })
+    group("scenery", {
+        { "City",                 A .. "City/Maps/Demonstration", fly = true, alone = true },
+        { "City in the evening",  A .. "City/Maps/Demonstration_Evening", fly = true, alone = true },
+        { "Casino street",        A .. "Casino/Maps/Demo_Scene", fly = true, alone = true },
+        { "Building site",        A .. "Construction/Maps/Demonstration" },
+        { "Gang town",            A .. "GangWarfare/Maps/Demonstation" },
+        { "War zone",             A .. "Military/Scenes/Demo" },
+        { "Office",               A .. "Office/Maps/Demonstration", fly = true, alone = true },
+        { "Night club",           A .. "NightClubs/Maps/Demo_NightClub_01", fly = true, alone = true },
+        { "Dance club",           A .. "NightClubs/Maps/Demo_DanceClub_01", fly = true, alone = true },
+        { "Dive bar",             A .. "NightClubs/Maps/Demo_Dive_Bar_01", fly = true, alone = true },
+        { "Rooftop bar",          A .. "NightClubs/Maps/Demo_Rooftop_Bar_01", fly = true, alone = true },
+        { "City parts",           A .. "City/Maps/Overview", fly = true, alone = true },
+        { "Casino parts",         A .. "Casino/Maps/Overview", fly = true, alone = true },
+        { "Club parts",           A .. "NightClubs/Maps/Overview", fly = true, alone = true },
+    })
+end
+
+-- Which coin maps are yours. Same rule as the game's map list: in your Steam inventory, or in the
+-- maps saved with your profile. The game only fetches the inventory in the main menu, so remember it.
+function Levels.look(pc)
+    local function each(list, fn) pcall(function() list:ForEach(function(_, e) pcall(fn, e:get()) end) end) end
+    each(pc.InventoryResultItems, function(d) if d.Quantity > 0 then Levels.owned[d.Definition.Value] = true end end)
+    each(pc.UnlockedMaps, function(c)
+        local n = c:GetFName():ToString()
+        for _, l in ipairs(Levels.list) do if l.item and n == "ShopItem_Map_" .. l[3] .. "_C" then Levels.owned[l.item] = true end end
+    end)
+end
+
+function Levels.locked(i) local l = Levels.list[i]; return l.item ~= nil and not Levels.owned[l.item] end
+
+local function mayTravel()
+    if paused or Levels.go then return false, "Wait for the level to finish loading" end
+    local pc, host, players = lobbyInfo()
+    if not pc then return false, "Wait for the level to finish loading" end
+    if not host then return false, "Only the host can load a level" end
+    return true, nil, math.max(players, 1)
+end
+
+function Levels.load()
+    local l = Levels.list[S.levelIdx]
+    if Levels.locked(S.levelIdx) then return notify(l[1] .. " costs Heist Coins. Buy it in the game's map list first") end
+    local good, why, players = mayTravel()
+    if not good then return notify(why) end
+    if l.alone and players > 1 then return notify(l[1] .. " doesn't work with friends. Load it when you're alone") end
+    notify("Loading " .. l[1])
+    Levels.go, Gui.want = { map = l[2], level = l, players = players }, false -- leaves once the window is closed
+end
+
+function Levels.menu()
+    local good, why = mayTravel()
+    if not good then return notify(why) end
+    notify("Going to the main menu")
+    Levels.go, Gui.want = { map = "/Game/Maps/Menu/MainMenu" }, false
+end
+
+-- the map we're on, like "/Game/Maps/TestMap"
+function Levels.here(pc)
+    local good, name = pcall(function() return pc:GetFullName():match("%s(/[^%.]+)%.") end)
+    return good and name or ""
+end
+
+function Levels.step(pc)
+    local lobby = Levels.here(pc) == "/Game/Maps/Menu/MainMenu"
+    if lobby or not getPlayer(pc) then Levels.look(pc) end
+    if Levels.arriving and getPlayer(pc) then Levels.arrived(pc) end
+    local go = Levels.go
+    if not go or go.left or UI.open then return end
+    local gi = findAll({ "RobberGI_C" })[1]
+    if lobby and go.level and not go.closed then
+        -- like the game's own Start button: no strangers joining halfway, then a moment for Steam
+        go.closed, go.at = true, os.clock() + 1
+        pcall(function() gi:SetLobbyType("Private", false) end)
+    end
+    if go.at and os.clock() < go.at then return end
+    go.left = true
+    if go.level then
+        -- some maps wait for as many players as the last heist had, unless told otherwise
+        pcall(function() gi.ConnectedPlayers = go.players end)
+        pcall(function() -- the game's own note of which heist this is
+            local entry = go.level[3] and "/Game/Maps/Menu/BP/Shop/Maps/ShopItem_Map_" .. go.level[3]
+            local cls = entry and loadClass(entry .. ".ShopItem_Map_" .. go.level[3] .. "_C")
+            if cls then gi.SelectedMap = cls end
+        end)
+    end
+    if not ok(KSL) then KSL = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary") end
+    KSL:ExecuteConsoleCommand(pc, "servertravel " .. go.map, pc) -- how the game starts a heist too
+    Levels.giveUpAt = os.clock() + 20
+end
+
+-- still here after 20 seconds: a slow computer, or it didn't work. Let them try again
+function Levels.stuck()
+    if Levels.go and Levels.go.left and os.clock() > Levels.giveUpAt then
+        Levels.go = nil
+        notify("Still loading. If nothing happens, try another level")
+    end
+end
+
+-- called when a level has finished loading, also after the game's own restart
+function Levels.arrived(pc)
+    Levels.go, Levels.arriving = nil, true
+    local p, here = getPlayer(pc), Levels.here(pc)
+    if not p then return end -- not put into the level yet: Levels.step tries again
+    Levels.arriving = nil
+    if not isHost(p) then return end
+    for _, l in ipairs(Levels.list) do
+        if l.fly and l[2] == here then
+            Levels.flying = not S.noclip
+            S.noclip = true
+            pcall(function() p:K2_SetActorLocation({ X = 0.0, Y = 0.0, Z = 300.0 }, false, {}, true) end) -- you've been falling
+            return notify("There's no floor to start on here, so you can fly")
+        end
+    end
+end
+
+function Levels.forget()
+    Levels.arriving = nil
+    if Levels.flying then S.noclip, Levels.flying = false, nil end
+end
+
+---------------------------------------------------------------------------
+-- Teleport / loot movement
+---------------------------------------------------------------------------
 local LOOT_ITEM_CLASSES = {}
 for _, c in ipairs(LOOT_CLASSES) do
     if c ~= "BP_CarValueOverlapper_C" then LOOT_ITEM_CLASSES[#LOOT_ITEM_CLASSES + 1] = c end
@@ -1660,6 +1929,7 @@ end
 ---------------------------------------------------------------------------
 local I = {
     god       = { kind = "toggle", label = "God mode", hot = "F5" },
+    autoRevive = { kind = "toggle", label = "Get back up by myself", desc = "The moment you go down. Only when you host or play alone" },
     ammo      = { kind = "toggle", label = "Infinite ammo", hot = "F6" },
     norecoil  = { kind = "toggle", label = "No recoil", desc = "Also removes bullet spread" },
     rapid     = { kind = "toggle", label = "Rapid fire", desc = "Makes every gun full auto" },
@@ -1682,6 +1952,7 @@ local I = {
     fpsIdx    = { kind = "choice", label = "FPS limit", values = FPS_LABELS, desc = "Lower is easier on the graphics card" },
     lootIdx   = { kind = "choice", label = "Loot is worth", values = LOOT_MULTS, desc = "Every item on the map" },
 
+    levelIdx      = { kind = "choice", label = "Level", values = Levels.names },
     spawnIdx      = { kind = "choice", label = "Item", values = SPAWN_LABELS },
     spawnCountIdx = { kind = "choice", label = "How many", values = SPAWN_COUNTS },
 
@@ -1757,7 +2028,7 @@ end
 local GLYPHS = { 169, 178, 290, 433, 399, 604, 395, 150, 256, 256, 437, 493, 191, 205, 191, 272, 399, 245, 413, 391, 418, 403, 399, 329, 401, 399, 191, 191, 493, 493, 493, 385, 421, 399, 405, 394, 407, 293, 287, 398, 417, 205, 372, 404, 289, 531, 432, 399, 395, 399, 409, 395, 311, 403, 371, 574, 375, 352, 313, 256, 272, 256, 452, 402, 201, 353, 366, 347, 366, 349, 241, 366, 375, 192, 192, 364, 188, 572, 378, 358, 366, 366, 337, 354, 240, 376, 324, 532, 337, 378, 299, 265, 226, 265, 509 }
 do
     local W, H, HEAD = 940, 560, 56
-    local HEIGHT = { Player = 440, Stealth = 300, Heist = 452, Items = 560, NPCs = 560, Money = 420, Settings = 440 } -- only as tall as the page needs
+    local HEIGHT = { Player = 476, Stealth = 300, Heist = 452, Levels = 606, Items = 560, NPCs = 560, Money = 420, Settings = 440 } -- only as tall as the page needs
     local function rgb(r, g, b, a) return { R = r, G = g, B = b, A = a or 1.0 } end
     local C = {
         panel = rgb(0.0, 0.0, 0.0, 0.80), head = rgb(0.0, 0.0, 0.0, 0.55), btn = rgb(0.0, 0.0, 0.0, 0.75),
@@ -1765,7 +2036,7 @@ do
         text = rgb(0.72, 0.72, 0.72), dim = rgb(0.27, 0.27, 0.27),
         yellow = rgb(0.547, 0.499, 0.0), yellowLit = rgb(0.41, 0.375, 0.0), onYellow = rgb(1.0, 1.0, 1.0), -- the accent colour, see restyle
     }
-    local PAGES = { "Player", "Stealth", "Heist", "Items", "NPCs", "Money", "Settings" }
+    local PAGES = { "Player", "Stealth", "Heist", "Levels", "Items", "NPCs", "Money", "Settings" }
     Gui.page = 1
 
     -- apply colour, background and size from the settings
@@ -2004,8 +2275,8 @@ do
 
     function draw.Player()
         heading(L, TOP, "Guns and health")
-        local y = checks(L, 400, TOP + 36, { "god", "ammo", "norecoil", "rapid", "onehit", "reload" })
-        button(L, y + 12, 190, "Heal me", healSelf, { desc = "Gets you back up if you're down" })
+        local y = checks(L, 400, TOP + 36, { "god", "autoRevive", "ammo", "norecoil", "rapid", "onehit", "reload" })
+        button(L, y + 12, 190, "Heal me", healSelf, { hot = "F1", desc = "Gets you back up if you're down" })
 
         heading(R, TOP, "Getting around")
         y = checks(R, 412, TOP + 36, { "noclip", "multijump" })
@@ -2038,6 +2309,39 @@ do
         options(L, TOP + 256, I.timeIdx, 112)
         options(L, TOP + 296, I.fpsIdx, 112)
         button(W - L - 220, TOP + 254, 220, "Win the heist", winHeist, { main = true, desc = "Everyone gets paid if you host, otherwise just you" })
+    end
+
+    -- part of a choice as a list; locked levels are dimmed and say why
+    local function levelRows(x, y, w, group)
+        local it, g = I.levelIdx, Levels.groups[group]
+        for i = g[1], g[2] do
+            local iy = y + (i - g[1]) * 22
+            local over = area(x, iy, w, 22, function() setChoice(it, i) end)
+            local on, locked = S.levelIdx == i, Levels.locked(i)
+            if on then outline(x, iy, w, 22, Gui.levelHere and C.yellow or C.white)
+            elseif over then box(x, iy, w, 22, C.line) end
+            text(x + 10, iy + 11, it.values[i], locked and C.dim or (on or over) and C.white or C.text, 15)
+            if locked then text(x + w - 10, iy + 11, "costs coins", C.dim, 14, 1)
+            elseif over and Levels.list[i].alone then text(x + w - 10, iy + 11, "only alone", C.dim, 14, 1) end
+        end
+    end
+
+    function draw.Levels()
+        Gui.levelHere = stop(step(I.levelIdx, -1), step(I.levelIdx, 1))
+        heading(L, TOP, "Heists")
+        levelRows(L - 10, TOP + 16, 272, "heists")
+        heading(L, TOP + 346, "Tutorials and jobs")
+        levelRows(L - 10, TOP + 362, 272, "jobs")
+
+        heading(344, TOP, "Never finished")
+        levelRows(334, TOP + 16, 272, "unfinished")
+        heading(344, TOP + 346, "Made for pictures")
+        levelRows(334, TOP + 362, 272, "photo")
+
+        heading(656, TOP, "Just scenery")
+        levelRows(646, TOP + 16, 272, "scenery")
+        button(646, TOP + 350, 272, "Load", Levels.load, { main = true, desc = "Everyone in the lobby comes along. Host only" })
+        button(646, TOP + 408, 272, "Back to the main menu", Levels.menu)
     end
 
     function draw.Items()
@@ -2333,6 +2637,8 @@ local function resetWorldRefs(reason)
     appliedTime = 1.0
     bonus, giftedCash, giftedXP, heistEnded = {}, 0, 0, false
     Squad.members, Squad.duels, Squad.fighting, Squad.aimable, Squad.waveWritten = {}, {}, {}, {}, nil
+    Revive.forget()
+    Levels.forget()
     UI.widget, UI.widgetAddr, UI.status, UI.statusSlot, UI.statusText = nil, nil, nil, nil, nil
     Gui.forget()
     UI.espLabels, UI.espBoxes = nil, nil
@@ -2415,7 +2721,7 @@ end
 
 local function activeList()
     local a = {}
-    for _, k in ipairs({ "god", "ammo", "norecoil", "rapid", "onehit", "reload", "multijump", "noclip", "esp", "lootEsp", "ghost", "freeze", "lockpick", "drill", "hack" }) do
+    for _, k in ipairs({ "god", "autoRevive", "ammo", "norecoil", "rapid", "onehit", "reload", "multijump", "noclip", "esp", "lootEsp", "ghost", "freeze", "lockpick", "drill", "hack" }) do
         if S[k] then a[#a + 1] = I[k].label end
     end
     for _, k in ipairs({ "speedIdx", "jumpIdx", "lootIdx", "timeIdx" }) do
@@ -2511,6 +2817,7 @@ local function gameTick()
         elseif os.clock() >= resumeAt then
             paused = false
             log("level ready - cheats active")
+            try(Levels.arrived, pc)
         end
         return
     end
@@ -2518,6 +2825,7 @@ local function gameTick()
     local p = getPlayer(pc)
     if p then
         try(tickPlayer, p, pc)
+        try(Revive.step, p, pc)
         try(drawEsp, p, pc)
         try(Squad.tick, p)
     end
@@ -2525,7 +2833,9 @@ local function gameTick()
         if not ok(GS) then GS = StaticFindObject("/Script/Engine.Default__GameplayStatics") end
         if pcall(function() GS:SetGlobalTimeDilation(pc, TIMES[S.timeIdx]) end) then appliedTime = TIMES[S.timeIdx] end
     end
+    Levels.stuck()
     if tickCount % 15 == 0 then
+        try(Levels.step, pc)
         try(tickWorld)
         pcall(ensureHooks)
     end
@@ -2571,6 +2881,7 @@ bind(Key.F7, quick("lockpick"))
 bind(Key.F8, quick("ghost"))
 bind(Key.F9, quick("noclip"))
 bind(Key.F10, spawnSelected)
+bind(Key.F1, healSelf)
 bind(Key.F2, quick("esp"))
 bind(Key.F3, teleportCrosshair)
 bind(Key.F4, Squad.spawn)
