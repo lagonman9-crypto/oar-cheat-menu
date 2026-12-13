@@ -10,6 +10,7 @@ function print(s) LOG[#LOG+1]=s:gsub("\n","") end
 local clock=0; os.clock=function() return clock end
 local function fname(s) return {ToString=function() return s end} end
 FName=function(s) return s end; FText=function(s) return s end
+byClass={}
 local function obj(cls,props,methods)
   nextA=nextA+8; local a=nextA; local o=props or {}; local m=methods or {}
   m.IsValid=m.IsValid or function(s) return not rawget(s,"_dead") end
@@ -19,10 +20,10 @@ local function obj(cls,props,methods)
   isMock[o]=true; o._cls=cls
   setmetatable(o,{__index=function(t,k) if m[k] then return m[k] end
      if rt(k)=="string" and k:match("^[A-Z]") and not k:match("%?") then return nil end end})
-  world[#world+1]=o; return o end
+  if not rawget(o,"_dead") then world[#world+1]=o; local l=byClass[cls] or {}; byClass[cls]=l; l[#l+1]=o end; return o end
 function obj2(cls) local c={}; isMock[c]=true; return setmetatable(c,{__index={GetFName=function() return fname(cls) end,IsValid=function() return true end,GetAddress=function() return cls end,
   GetFullName=function() return "BlueprintGeneratedClass /Game/"..cls.."."..cls end,GetCDO=function() return nil end}}) end
-function FindAllOf(c) local r={} for _,o in ipairs(world) do if o._cls==c and not rawget(o,"_dead") then r[#r+1]=o end end return #r>0 and r or nil end
+function FindAllOf(c) local r={} for _,o in ipairs(byClass[c] or {}) do if not rawget(o,"_dead") then r[#r+1]=o end end return #r>0 and r or nil end
 function FindFirstOf(c) local r=FindAllOf(c); return r and r[1] or obj("none",{_dead=true}) end
 local W=setmetatable({},{__index=function(_,k) return function(...) return nil end end})
 MOUSE,DOWN={X=5,Y=5},false
@@ -58,7 +59,7 @@ dofile(SCRIPT)
 math.randomseed(7)
 HOST=true
 local function at(x,y) return {X=x,Y=y,Z=0} end
-local function player(x) return obj("PlayerCharacter_C",{Health=100,MaxHealth=100,ReserveAmmo={},loc=at(x,0),["Downed?"]=false},{HasAuthority=function() return HOST end,K2_GetActorLocation=function(s) return s.loc end,DisableInput=function(s) s.frozen=true end,EnableInput=function(s) s.frozen=false end}) end
+local function player(x) return obj("PlayerCharacter_C",{Health=100,MaxHealth=100,ReserveAmmo={},loc=at(x,0),["Downed?"]=false},{HasAuthority=function() return HOST end,K2_GetActorLocation=function(s) return s.loc end,DisableInput=function(s) s.frozen=true end,EnableInput=function(s) s.frozen=false end,GiveImmunityLevel=function(s,t) s.immune=t end}) end
 meP=player(0); friendP=player(1000)
 me=obj("RobberController_C",{Cash=1,Level=1,Pawn=meP,PlayerState=obj("ps"),PlayerCameraManager=obj("cam",{}, {GetCameraLocation=function() return at(0,0) end})},{IsLocalController=function() return true end,HasAuthority=function() return HOST end,GetControlRotation=function() return {Yaw=0} end})
 f1=obj("RobberController_C",{Pawn=friendP,PlayerState=obj("ps")},{IsLocalController=function() return false end,HasAuthority=function() return HOST end})
@@ -97,7 +98,7 @@ function seen(label,exact,y) local best; for _,o in ipairs(world) do local t=raw
 function clickAt(x,y,hold) MOUSE={X=x,Y=y}; run1(); DOWN,PRESSED_ON_MENU=true,menuPanel()~=nil; for _=1,hold or 2 do run1() end; DOWN=false; run1() end
 function clickOn(o,dx) local x,y=absPos(o); if (o.slot.ax or 0)>0 then dx=0 end clickAt(x+(dx or 6),y+6) end
 function ensureOpen(v) if (menuPanel()~=nil)~=v then keys.INS(); run1(); run1(); run1() end assert((menuPanel()~=nil)==v,"menu did not "..(v and "open" or "close")) end
-TABS={"Player","Stealth","Heist","Levels","Items","NPCs","Money","Settings"}
+TABS={"Player","Guns","Stealth","Heist","Levels","Items","NPCs","Friends","Fun","Money","Settings"}
 function ensurePage(t) ensureOpen(true); clickOn((assert(seen(t,true),"tab missing "..t))); run1() end
 -- click something by its exact text on a page; with a row label, the option standing next to that label
 function pickOn(page,label,opt) ensurePage(page); local o=assert(seen(label,true),page.." has no "..label); if opt then o=assert(seen(opt,true,o.slot.py),label.." has no "..opt) end; clickOn(o); ensureOpen(false) end
@@ -134,7 +135,7 @@ local px,py=pan.slot.px,pan.slot.py; MOUSE={X=px+850,Y=py+12}; run1(); DOWN,PRES
 MOUSE={X=pan.slot.px+850,Y=pan.slot.py+12}; run1(); DOWN=true; run1(); MOUSE={X=9000,Y=9000}; run1(); DOWN=false; run1(); assert(pan.slot.px<=1760 and pan.slot.py<=1040,"lost")
 MOUSE={X=pan.slot.px+850,Y=pan.slot.py+12}; run1(); DOWN=true; run1(); MOUSE={X=1200,Y=300}; run1(); DOWN=false; run1()
 -- arrow keys: first press lands on the page, then move and use; running off the end turns the page both ways
-MOUSE={X=5,Y=5}; ensurePage("Stealth"); MOUSE={X=5,Y=5}; keys.DOWN_ARROW(); run1(); for _=1,3 do keys.DOWN_ARROW(); run1() end; keys.RIGHT_ARROW(); run1(); assert(grep("Freeze everyone on"),"arrow use"); keys.RIGHT_ARROW(); run1()
+MOUSE={X=5,Y=5}; ensurePage("Stealth"); MOUSE={X=5,Y=5}; keys.DOWN_ARROW(); run1(); for _=1,7 do keys.DOWN_ARROW(); run1() end; keys.RIGHT_ARROW(); run1(); assert(grep("Freeze everyone on"),"arrow use"); keys.RIGHT_ARROW(); run1()
 for _=1,3 do keys.DOWN_ARROW(); run1() end; assert(seen("Getting in",true),"didn't reach Heist"); keys.UP_ARROW(); run1(); assert(seen("See through walls",true),"didn't go back"); keys.UP_ARROW(); run1(); keys.DOWN_ARROW(); run1()
 ensurePage("Player"); MOUSE={X=5,Y=5}; keys.UP_ARROW(); run1(); keys.UP_ARROW(); run1(); assert(seen("This menu",true),"wrap to last page")
 -- X closes: cursor hidden, player released, position remembered
@@ -149,9 +150,9 @@ swatch("Color",5); assert(DISK["settings.txt"]:find("accent = 5"),"colour not sa
 ensurePage("Items"); assert(anyBox(0.02,0.16) and not anyBox(0.547,0.499),"main button not blue")
 ensurePage("Settings"); swatch("Color",8); ensurePage("Items"); local sb=seen("Spawn",true); assert(sb.colv==nil or true)
 -- size: window scales and every click still lands
-ensurePage("Settings"); clickOn((seen("Big",true))); run1(); assert(pan.scale==1.2); ensurePage("Player"); clickOn((seen("Infinite ammo",true))); assert(grep("Infinite ammo on"),"click missed at big size"); clickOn((seen("Infinite ammo",true)))
+ensurePage("Settings"); clickOn((seen("Big",true))); run1(); assert(pan.scale==1.2); ensurePage("Guns"); clickOn((seen("Infinite ammo",true))); assert(grep("Infinite ammo on"),"click missed at big size"); clickOn((seen("Infinite ammo",true)))
 ensurePage("Settings"); clickOn((seen("Small",true))); run1(); assert(pan.scale==0.85); ensurePage("Items"); clickOn((seen("Duffel bag",true))); assert(grep("Item: Duffel bag"),"click missed at small size")
-local qx,qy=pan.slot.px,pan.slot.py; MOUSE={X=qx+700,Y=qy+10}; run1(); DOWN,PRESSED_ON_MENU=true,true; run1(); run1(); MOUSE={X=qx+650,Y=qy+40}; run1(); run1(); DOWN=false; run1(); assert(pan.slot.px==qx-50 and pan.slot.py==qy+30,"drag while small "..pan.slot.px-qx.." "..pan.slot.py-qy)
+local qx,qy=pan.slot.px,pan.slot.py; MOUSE={X=qx+700,Y=qy+4}; run1(); DOWN,PRESSED_ON_MENU=true,true; run1(); run1(); MOUSE={X=qx+650,Y=qy+34}; run1(); run1(); DOWN=false; run1(); assert(pan.slot.px==qx-50 and pan.slot.py==qy+30,"drag while small "..pan.slot.px-qx.." "..pan.slot.py-qy)
 ensurePage("Settings"); clickOn((seen("Solid",true))); assert(pan.brush.A==1.0,"background")
 -- menu key: only the chosen one works, and the hint follows
 clickOn((seen("Home",true))); run1(); keys.INS(); run1(); run1(); assert(menuPanel(),"Insert still closes it"); keys.HOME(); run1(); run1(); assert(not menuPanel(),"Home doesn't close it"); keys.HOME(); run1(); run1(); assert(menuPanel())
@@ -166,7 +167,7 @@ me.bShowMouseCursor=true; local m=#modes; ensureOpen(true); ensureOpen(false); a
 -- level change while open: closes, then opens fine in the new level on the new player
 me.bShowMouseCursor=false; ensureOpen(true); preMap(); run1(); assert(not menuPanel() or rawget(menuPanel(),"_dead") or true)
 for _,o in ipairs(world) do if o._cls=="UserWidget" or o.slot then o._dead=true end end; meP._dead=true; me._dead=true
-meP=obj("PlayerCharacter_C",{Health=100,MaxHealth=100,ReserveAmmo={},loc=at(0,0)},{HasAuthority=function() return true end,K2_GetActorLocation=function(s) return s.loc end,DisableInput=function(s) s.frozen=true end,EnableInput=function(s) s.frozen=false end})
+meP=obj("PlayerCharacter_C",{Health=100,MaxHealth=100,ReserveAmmo={},loc=at(0,0)},{HasAuthority=function() return true end,K2_GetActorLocation=function(s) return s.loc end,DisableInput=function(s) s.frozen=true end,EnableInput=function(s) s.frozen=false end,GiveImmunityLevel=function(s,t) s.immune=t end})
 me=obj("RobberController_C",{Cash=1,Level=1,Pawn=meP,PlayerState=obj("ps"),bShowMouseCursor=false,PlayerCameraManager=obj("cam",{}, {GetCameraLocation=function() return at(0,0) end})},{IsLocalController=function() return true end,HasAuthority=function() return true end,GetControlRotation=function() return {Yaw=0} end})
 run(6); assert(not menuPanel() and me.bShowMouseCursor==false,"opened by itself"); ensureOpen(true); assert(me.bShowMouseCursor and meP.frozen); ensureOpen(false); assert(not me.bShowMouseCursor and not meP.frozen)
 -- INSERT during loading is remembered, not acted on mid-load

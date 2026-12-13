@@ -8,6 +8,8 @@
     F10             spawn the selected item
     F1              heal, or get back up
     F2              ESP on/off
+    PAUSE           all cheats off
+    E, Q, Z         gravity gun, push and zoom, when switched on
     F3              teleport to crosshair
     F4              spawn the selected NPCs
 
@@ -15,7 +17,7 @@
     As a client in someone else's lobby most of them will be overridden by the host.
 ]]
 
-local VERSION = "1.1.0"
+local VERSION = "1.2.0"
 
 -- If a copy of this file fails halfway, the loader starts the previous version in the same Lua
 -- engine. Whatever the failed copy had already set up must go quiet then.
@@ -120,6 +122,12 @@ local S = {
     spawnIdx = 8, spawnCountIdx = 1, lootIdx = 1,
     reload = false, multijump = false, esp = false, lootEsp = false, timeIdx = 3,
     share = true, autoRevive = false, levelIdx = 1,
+    boom = false, boomAll = false, boomIdx = 1,
+    noFall = false, easy = false, reach = false, third = false, zoom = false, fovIdx = 1, brightIdx = 1,
+    aim = false, magic = false, bulletsIdx = 1, gunIdx = 1,
+    friendEsp = false, thingEsp = false, staff = false, lasers = false, noAlarm = false, noPolice = false,
+    friendGod = false, friendUp = false, friendAmmo = false,
+    gravIdx = 1, sizeIdx = 1, slowAim = false, push = false, grab = false, party = false,
     npcIdx = 1, sideIdx = 1, npcGunIdx = 1, npcCountIdx = 2, orderIdx = 1, guardGod = false,
 }
 local SPEEDS = { 1.0, 1.5, 2.0, 3.0, 5.0 }
@@ -371,18 +379,29 @@ end
 local function addCash(amount)
     local pc = getPC()
     if not pc then return notify("No player controller found") end
-    local new = math.min(math.floor(pc.Cash + amount), 2000000000)
+    local had = pc.Cash
+    local new = math.min(math.floor(had + amount), 2000000000) -- the game can't count past 2.1 billion
+    if new <= had and amount > 0 then return notify("You already have the most cash the game can hold") end
     pc.Cash = new
     -- keeps RandomMultiplier/MultipliedValue in sync (the shop checks this before buying)
     pcall(function() pc["Set Multiply Value"](pc, new) end)
     pcall(function() pc:SaveCash() end)
-    notify(string.format("$%s added", commas(amount)))
+    notify(amount < 0 and "Cash set back to $2,000,000,000, the most the game can hold" or string.format("$%s added", commas(new - had)))
 end
 
 local function addXP(amount)
     local pc = getPC()
     if not pc then return notify("No player controller found") end
-    try(function() pc:AddEXP(amount, {}) end)
+    -- the game goes up one level per call inside itself (level x 160 XP each), so a big
+    -- amount goes in as portions of 50 levels at most
+    try(function()
+        local left = amount
+        while left > 0 do
+            local part = math.min(left, 4000.0 * (2 * pc.Level + 50))
+            pc:AddEXP(part, {})
+            left = left - part
+        end
+    end)
     pcall(function() pc:SaveLevel() end)
     notify(string.format("%s XP added, you're level %d", commas(amount), pc.Level))
 end
@@ -404,6 +423,18 @@ local DAMAGE_HOOKS = {
     "/Game/BP/Player/PlayerCharacter.PlayerCharacter_C:FallDamage",
 }
 
+local Boom = { queue = {}, last = {}, safe = {}, marks = 0 } -- explosive bullets, further down
+local Mods = { hits = 0 }                         -- and the rest of the newer mods
+
+-- your own body. At the security cameras you control a camera instead, and it knows whose body that was
+function Mods.body(pc)
+    local p
+    p, pc = getPlayer(pc)
+    if p or not pc then return p, pc end
+    pcall(function() p = pc.Pawn["Possessed Player"] end)
+    return ok(p) and p or nil, pc
+end
+
 local function ensureHooks()
     for _, path in ipairs(DAMAGE_HOOKS) do
         local f = StaticFindObject(path)
@@ -411,7 +442,8 @@ local function ensureHooks()
             local a = addr(f)
             if hooked[path] ~= a then
                 local good, err = pcall(RegisterHook, path, function(ctx, dmg)
-                    if retired() or not S.god or worldPaused() or not dmg then return end
+                    if retired() or worldPaused() or not dmg then return end
+                    if not S.god then return end
                     pcall(function()
                         if type(dmg:get()) == "number" and isLocalPlayer(ctx) then dmg:set(0) end
                     end)
@@ -425,6 +457,16 @@ local function ensureHooks()
                 end
             end
         end
+    end
+    local f = StaticFindObject(Boom.SHOT)
+    if ok(f) and hooked[Boom.SHOT] ~= addr(f) then
+        hooked[Boom.SHOT] = addr(f)
+        local good, err = pcall(RegisterHook, Boom.SHOT, function(ctx, hit)
+            if retired() or worldPaused() or not hit then return end
+            if S.magic and isLocalPlayer(ctx) then Mods.hits = math.min(Mods.hits + 1, 10) end
+            if S.boom then pcall(Boom.shot, ctx, hit) end
+        end)
+        log(good and "hooked " .. Boom.SHOT or "could not hook " .. Boom.SHOT .. ": " .. tostring(err))
     end
 end
 
@@ -485,8 +527,24 @@ end
 
 -- write a gun stat on both the held gun and its type defaults
 local function gunSet(gun, prop, value)
-    pcall(setWithOrig, gun, prop, value)
     pcall(setCDO, gun, prop, value)
+    pcall(setWithOrig, gun, prop, value)
+end
+
+-- A gun you take out while a cheat is on is made from the changed type defaults, so what it
+-- has now isn't its own. Note the type's real value for those, before anything gets written.
+local function newGun(gun)
+    local a = addr(gun)
+    if Mods.gun == a then return end
+    Mods.gun = a
+    for k in pairs(orig) do if k:sub(1, #a + 1) == a .. "|" then orig[k] = nil end end -- was another gun's
+    local cdo, path = getCDO(gun)
+    for prop, real in pairs(cdo and cdoOrig[path] or {}) do
+        local now, cheat = gun[prop], cdo[prop]
+        if now == cheat or type(now) == "number" and math.abs(now - cheat) < 0.0001 then
+            orig[a .. "|" .. prop] = { cls = gun:GetClass():GetFName():ToString(), prop = prop, value = real }
+        end
+    end
 end
 
 local function tickPlayer(p, pc)
@@ -499,6 +557,7 @@ local function tickPlayer(p, pc)
 
     local gun = p.HoldingGun
     local hasGun = ok(gun)
+    if hasGun then pcall(newGun, gun) end
 
     if S.ammo then
         if hasGun and gun.MagSize > 0 and gun.BulletsLeft < gun.MagSize then gun.BulletsLeft = gun.MagSize end
@@ -559,7 +618,10 @@ local function tickPlayer(p, pc)
             t = { base = cur, written = cur }
             speedTrack[key] = t
         end
-        local want = t.base * mult
+        -- aiming, barbed wire and heavy things make the game pick something below the normal 350
+        local want = (S.easy and t.base > 0 and math.max(t.base, 350.0) or t.base) * mult
+        -- never exactly one of the game's own speeds (350 * 1.5 is its sprint), or its changes go unnoticed
+        if want ~= t.base then want = want + 1 end
         if math.abs(cur - want) > 0.5 then
             cm.MaxWalkSpeed = want
             t.written = want
@@ -600,13 +662,19 @@ local function tickPlayer(p, pc)
 end
 
 local function disableNoclip()
-    local p = getPlayer()
+    local p = Mods.body()
     if not p then return end
     pcall(function()
         p:SetActorEnableCollision(true)
         local cm = p.CharacterMovement
         cm.Velocity = { X = 0.0, Y = 0.0, Z = 0.0 }
         cm:SetMovementMode(3, 0) -- falling -> lands into walking
+    end)
+    -- inside a wall or under the map: back to where you last stood
+    pcall(function()
+        if Mods.safe and not (p:K2_TeleportTo(p:K2_GetActorLocation(), p:K2_GetActorRotation()) and Mods.floorBelow(p)) then
+            p:K2_SetActorLocation(Mods.safe, false, {}, true)
+        end
     end)
 end
 
@@ -957,7 +1025,9 @@ local function giftLobby(cash, xp)
     local p = getPlayer(pc)
     if not p or not findTruck() then return false end
     if heistEnded then notify("This heist is already over"); return true end
-    if giftedCash + cash > GIFT_CASH_MAX or giftedXP + xp > GIFT_XP_MAX then
+    local asked = cash + xp
+    cash, xp = math.min(cash, GIFT_CASH_MAX - giftedCash), math.min(xp, GIFT_XP_MAX - giftedXP) + 0.0
+    if cash + xp <= 0 then
         notify("That's the limit for one heist: $100,000,000 and 1,000,000 XP")
         return true
     end
@@ -968,9 +1038,9 @@ local function giftLobby(cash, xp)
     end
     giftedCash, giftedXP = giftedCash + cash, giftedXP + xp
     log("truck total take is now $" .. commas(info or 0))
-    notify(string.format("%s%s%s for each of you when the heist ends",
+    notify(string.format("%s%s%s for each of you when the heist ends%s",
         giftedCash > 0 and "$" .. commas(giftedCash) or "", giftedCash > 0 and giftedXP > 0 and " and " or "",
-        giftedXP > 0 and commas(giftedXP) .. " XP" or ""))
+        giftedXP > 0 and commas(giftedXP) .. " XP" or "", cash + xp < asked and ", the most for one heist" or ""))
     return true
 end
 
@@ -1221,7 +1291,7 @@ local function moveActor(o, x, y, z)
     pcall(function() o:K2_SetActorLocation({ X = x, Y = y, Z = z }, false, {}, true) end)
     pcall(function()
         local r = o.RootComponent
-        if ok(r) then r:SetPhysicsLinearVelocity({ X = 0.0, Y = 0.0, Z = 0.0 }, false) end
+        if ok(r) then r:SetPhysicsLinearVelocity({ X = 0.0, Y = 0.0, Z = 0.0 }, false, FName("None")) end
     end)
 end
 
@@ -1657,12 +1727,21 @@ end
 
 -- the police wave director counts our NPCs as its own; give it that many extra slots
 local function keepWavesComing(count)
+    if S.noPolice then Squad.waveWritten = nil; return end
     for _, w in ipairs(findAll({ "PoliceWaveSpawner_C" })) do
         local cur = w.MaxPoliceAmount
-        if cur ~= Squad.waveWritten then Squad.waveBase = cur end
-        local want = Squad.waveBase + count
+        if cur ~= Squad.waveWritten then Squad.waveBase = Mods.policeBase or cur end
+        local want = math.max(Squad.waveBase + count, Mods.policeBase and 30 or 0)
         if cur ~= want then w.MaxPoliceAmount = want end
         Squad.waveWritten = want
+        local now, others = os.clock(), -count
+        local seen = {}
+        for _, o in ipairs(findAll(POLICE_CLASSES)) do
+            if not seen[addr(o)] and not o["Dead?"] then seen[addr(o)] = true; others = others + 1 end
+        end
+        if count < 2 or others > 1 or not w["CopsAlerted?"] or w["WavePause?"] or (w.CurrentWaveRemain or 0) > 0 then Squad.quietSince = nil
+        elseif not Squad.quietSince then Squad.quietSince = now
+        elseif now - Squad.quietSince > 35 then Squad.quietSince = nil; w:ForceNewWave() end
     end
 end
 
@@ -1724,6 +1803,8 @@ local ESP_COL = {
     civ   = { R = 0.85, G = 0.85, B = 0.85, A = 1.0 },
     cam   = { R = 1.0,  G = 0.85, B = 0.1,  A = 1.0 },
     loot  = { R = 0.3,  G = 1.0,  B = 0.4,  A = 1.0 },
+    friend = { R = 0.45, G = 0.95, B = 0.95, A = 1.0 }, friendDown = { R = 1.0, G = 0.1, B = 0.1, A = 1.0 },
+    thing = { R = 1.0,  G = 0.55, B = 0.95, A = 1.0 },
 }
 
 local NAMES = {
@@ -1783,7 +1864,20 @@ local function scanEsp()
         for _, o in ipairs(findAll(CAMERA_CLASSES)) do t[#t + 1] = { o = o, kind = "cam", name = "Camera" } end
     end
     if S.lootEsp then
-        for _, o in ipairs(findAll(LOOT_ITEM_CLASSES)) do t[#t + 1] = { o = o, kind = "loot", name = prettyName(o) } end
+        for _, o in ipairs(findAll(LOOT_ITEM_CLASSES)) do
+            if not bonus[addr(o)] then t[#t + 1] = { o = o, kind = "loot", name = prettyName(o) } end
+        end
+    end
+    if S.friendEsp then
+        local p = getPlayer()
+        if p then Mods.scanFriends(p, function(o, name) t[#t + 1] = { o = o, kind = "friend", name = name } end) end
+    end
+    if S.thingEsp then
+        if os.clock() >= (Mods.thingsAt or 0) then -- many kinds of objects: not as often as people
+            Mods.thingsAt, Mods.things = os.clock() + 1, {}
+            Mods.scanThings(function(o, name) Mods.things[#Mods.things + 1] = { o = o, kind = "thing", name = name } end)
+        end
+        for _, e in ipairs(Mods.things) do t[#t + 1] = e end
     end
     espTargets = t
 end
@@ -1834,7 +1928,7 @@ local function placeBox(b, cx, top, bottom, kind)
 end
 
 local function drawEsp(p, pc)
-    if not (S.esp or S.lootEsp) or not UI.espLabels then
+    if not (S.esp or S.lootEsp or S.friendEsp or S.thingEsp) or not UI.espLabels then
         if espShown then hideEsp() end
         return
     end
@@ -1843,7 +1937,7 @@ local function drawEsp(p, pc)
         espNextScan = os.clock() + 0.25
     end
     local cam = pc.PlayerCameraManager:GetCameraLocation()
-    local list = {}
+    local list, me = {}, p:K2_GetActorLocation()
     for _, t in ipairs(espTargets) do
         if ok(t.o) then
             local skip = false
@@ -1856,16 +1950,24 @@ local function drawEsp(p, pc)
                 local dx, dy, dz = loc.X - cam.X, loc.Y - cam.Y, loc.Z - cam.Z
                 t.dist = math.sqrt(dx * dx + dy * dy + dz * dz) / 100
                 t.loc = loc
-                if t.dist <= Cfg.ranges[Cfg.espRange] then list[#list + 1] = t end
+                -- friends always, and nothing for the keycard in your own hand
+                if t.kind == "friend" or t.dist <= Cfg.ranges[Cfg.espRange] and not (t.kind == "thing"
+                    and (loc.X - me.X) ^ 2 + (loc.Y - me.Y) ^ 2 + (loc.Z - me.Z) ^ 2 < 150 ^ 2) then list[#list + 1] = t end
             end
         end
     end
-    table.sort(list, function(a, b) return a.dist < b.dist end)
+    table.sort(list, function(a, b)
+        -- there's only room for so many labels: friends and keycards before all the loot
+        local ra, rb = a.kind == "friend" and 1 or a.kind == "thing" and 2 or 3, b.kind == "friend" and 1 or b.kind == "thing" and 2 or 3
+        if ra ~= rb then return ra < rb end
+        return a.dist < b.dist
+    end)
 
     local li, bi = 0, 0
     for _, t in ipairs(list) do
         if li >= ESP_LABELS then break end
-        local person = (t.kind == "enemy" or t.kind == "civ" or t.kind == "guard")
+        local person = (t.kind == "enemy" or t.kind == "civ" or t.kind == "guard" or t.kind == "friend")
+        local kind = t.kind
         local hx, hy = project(pc, { X = t.loc.X, Y = t.loc.Y, Z = t.loc.Z + (person and 95 or 20) })
         if hx then
             local text
@@ -1873,6 +1975,11 @@ local function drawEsp(p, pc)
                 local v = 0
                 pcall(function() v = t.o.Value end)
                 text = string.format("%s  $%s  %dm", t.name, commas(v or 0), math.floor(t.dist))
+            elseif kind == "friend" then
+                local down, health = false, ""
+                pcall(function() down = t.o["Downed?"] == true; health = math.floor(t.o.Health) .. " HP" end)
+                if down then kind = "friendDown" end
+                text = string.format("%s  %s  %dm", t.name, down and "DOWN" or health, math.floor(t.dist))
             else
                 text = string.format("%s  %dm", t.name, math.floor(t.dist))
             end
@@ -1880,11 +1987,11 @@ local function drawEsp(p, pc)
                 local fx, fy = project(pc, { X = t.loc.X, Y = t.loc.Y, Z = t.loc.Z - 90 })
                 if fx then
                     bi = bi + 1
-                    placeBox(UI.espBoxes[bi], (hx + fx) / 2, hy, fy, t.kind)
+                    placeBox(UI.espBoxes[bi], (hx + fx) / 2, hy, fy, kind)
                 end
             end
             li = li + 1
-            placeLabel(UI.espLabels[li], hx, hy, text, t.kind)
+            placeLabel(UI.espLabels[li], hx, hy, text, kind)
         end
     end
     for i = li + 1, #UI.espLabels do espWidgetSet(UI.espLabels[i], false) end
@@ -1897,6 +2004,1163 @@ end
 ---------------------------------------------------------------------------
 -- Toggle side effects (restore values when turned off)
 ---------------------------------------------------------------------------
+---------------------------------------------------------------------------
+-- Explosive bullets: the same explosion the game's own frag grenade makes, where a bullet lands.
+-- Host only. Everyone sees them, and nobody in the lobby gets hurt by them.
+---------------------------------------------------------------------------
+Boom.SHOT = "/Game/BP/Player/PlayerCharacter.PlayerCharacter_C:BulletTraceVisuals" -- once for every bullet
+-- the damage is also how hard things get thrown around: much more and loot flies out of the building
+Boom.SIZES = {
+    { label = "Small", radius = 250.0, damage = 1000, every = 0.2,  look = "Explosion_medium" }, -- the grenade has 250 and 500
+    { label = "Big",   radius = 500.0, damage = 1600, every = 0.35, look = "Explosion_large" },
+    { label = "Huge",  radius = 750.0, damage = 2500, every = 0.6,  look = "Explosion_Giant" },
+}
+Boom.PLAYERS = { "PlayerCharacter_C", "PlayerCharacter_Rain_C" }
+
+local function plain(v) return { X = v.X + 0.0, Y = v.Y + 0.0, Z = v.Z + 0.0 } end
+
+-- runs in the middle of the game's shooting code, so it only writes down where the bullet landed
+function Boom.shot(ctx, hit)
+    if not S.boomAll and not isLocalPlayer(ctx) then return end
+    local who, now = addr(ctx:get()), os.clock()
+    if now - (Boom.last[who] or -1) < Boom.SIZES[S.boomIdx].every or #Boom.queue >= 4 then return end
+    local b = {}
+    local good, err = pcall(function()
+        local h = hit:get()
+        if h.bBlockingHit then b.at, b.normal = plain(h.ImpactPoint), plain(h.ImpactNormal) end
+    end)
+    if not good then
+        if not Boom.noted then Boom.noted = true; log("can't read where bullets land, using the crosshair: " .. tostring(err)) end
+        if not isLocalPlayer(ctx) then return end
+    elseif not b.at then return end -- into the sky
+    Boom.queue[#Boom.queue + 1] = b
+    Boom.last[who] = now
+end
+
+function Boom.explode(p, at, normal)
+    local size = Boom.SIZES[S.boomIdx]
+    local cls = loadClass("/Game/BP/Explosives/Explosive_NoMesh.Explosive_NoMesh_C")
+    if not cls then return notify("Could not load the explosion") end
+    if not ok(GS) then GS = StaticFindObject("/Script/Engine.Default__GameplayStatics") end
+    -- a bit away from the surface, or the wall it hit takes the whole blast
+    local loc = { X = at.X + normal.X * 40, Y = at.Y + normal.Y * 40, Z = at.Z + normal.Z * 40 - 35 }
+    -- scorch marks on the floor never fade. After a while go off higher up, where it leaves none
+    if normal.Z > 0.5 then
+        Boom.marks = Boom.marks + 1
+        if Boom.marks > 40 then loc.Z = at.Z + 80 end
+    end
+    for _, o in ipairs(findAll(Boom.PLAYERS)) do
+        pcall(function()
+            local l = o:K2_GetActorLocation()
+            local d2 = (l.X - loc.X) ^ 2 + (l.Y - loc.Y) ^ 2 + (l.Z - loc.Z) ^ 2
+            -- not if something already protects them: this would cut that short
+            local a, now = addr(o), os.clock()
+            local mine = Boom.safe[a] and now - Boom.safe[a] < 2.5
+            if d2 < (size.radius + 200) ^ 2 and (o.DamageImmunity <= 0 or mine and now - Boom.safe[a] > 0.3) then
+                o:GiveImmunityLevel(2.0) -- long enough for a slow connection
+                Boom.safe[a] = now
+            end
+        end)
+    end
+    local tr = { Rotation = { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 }, Translation = loc, Scale3D = { X = 1.0, Y = 1.0, Z = 1.0 } }
+    local e = GS:BeginDeferredActorSpawnFromClass(p, cls, tr, 1, nil)
+    if not ok(e) then return end
+    e.ExplosionRadius, e.ExplosionDamage, e.Health = size.radius, size.damage, 0
+    local look = loadClass("/Game/Models/Particles/" .. size.look .. "." .. size.look)
+    if look then e.ExplosiontParticle = look end -- spelled like that in the game
+    GS:FinishSpawningActor(e, tr)
+    e:ExplodeServer() -- cleans itself up
+end
+
+-- what's under the crosshair
+function Boom.aim(p, pc)
+    if not ok(KSL) then KSL = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary") end
+    if not ok(KML) then KML = StaticFindObject("/Script/Engine.Default__KismetMathLibrary") end
+    local cam, f, hit = pc.PlayerCameraManager:GetCameraLocation(), KML:GetForwardVector(pc:GetControlRotation()), {}
+    local far = { X = cam.X + f.X * 30000, Y = cam.Y + f.Y * 30000, Z = cam.Z + f.Z * 30000 }
+    -- 2 = what bullets use. The normal one (0) looks straight through cops
+    local found = KSL:LineTraceSingle(p, cam, far, 2, false, {}, 0, hit, true,
+        { R = 1.0, G = 0.0, B = 0.0, A = 1.0 }, { R = 0.0, G = 1.0, B = 0.0, A = 1.0 }, 0.0)
+    if not found then return nil end
+    local h = hit.OutHit or hit
+    return plain(h.ImpactPoint), plain(h.ImpactNormal)
+end
+
+function Boom.step(p, pc)
+    local b = table.remove(Boom.queue, 1) -- one each step, so a shotgun can't make the game stutter
+    if not b then return end
+    if not isHost(p) then
+        Boom.queue = {}
+        if not Boom.told then Boom.told = true; notify("Explosive bullets only work when you host or play alone") end
+        return
+    end
+    if not b.at then b.at, b.normal = Boom.aim(p, pc) end
+    if b.at then Boom.explode(p, b.at, b.normal) end
+end
+
+function Boom.lookingAt()
+    local p, pc = getPlayer()
+    if not p then return notify("Not in a heist") end
+    if not isHost(p) then return notify("Explosions only work when you host or play alone") end
+    local at, normal = Boom.aim(p, pc)
+    if not at then return notify("Nothing there to blow up") end
+    Boom.explode(p, at, normal)
+end
+
+function Boom.forget() Boom.queue, Boom.last, Boom.safe, Boom.marks, Boom.told = {}, {}, {}, 0, nil end
+
+---------------------------------------------------------------------------
+-- More mods: friends, guns, heist, fun and view. All in the Mods table.
+--
+-- Mods.player runs every step, Mods.world twice a second, Mods.off[key] when a checkbox is
+-- cleared, Mods.forget when the level goes away (then nothing may be touched any more).
+---------------------------------------------------------------------------
+do
+local M = Mods
+M.off = {}
+local function className(o) return o:GetClass():GetFName():ToString() end
+local function dist2(a, b) local x, y, z = a.X - b.X, a.Y - b.Y, a.Z - b.Z; return x * x + y * y + z * z end
+local WHITE = { R = 1.0, G = 1.0, B = 1.0, A = 1.0 }
+local HOST_ONLY = "Only works when you host or play alone"
+
+-- same step of the game, but a moment later
+local function later(seconds, fn) M.todo[#M.todo + 1] = { at = os.clock() + seconds, fn = fn } end
+
+-- FindAllOf can return an object twice (once for its own class, once for its parent's)
+local function each(classes, fn)
+    local seen = {}
+    for _, o in ipairs(findAll(classes)) do
+        local a = addr(o)
+        if not seen[a] then
+            seen[a] = true
+            local good, err = pcall(fn, o, a)
+            if not good and not M.warned[tostring(err)] then M.warned[tostring(err)] = true; log("problem: " .. tostring(err)) end
+        end
+    end
+end
+
+local function find(classes, a)
+    for _, o in ipairs(findAll(classes)) do if addr(o) == a then return o end end
+end
+
+local function tools()
+    if not ok(KSL) then KSL = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary") end
+    if not ok(KML) then KML = StaticFindObject("/Script/Engine.Default__KismetMathLibrary") end
+    if not ok(GS) then GS = StaticFindObject("/Script/Engine.Default__GameplayStatics") end
+end
+
+local function num(v) return { X = v.X + 0.0, Y = v.Y + 0.0, Z = v.Z + 0.0 } end
+local function along(a, f, d) return { X = a.X + f.X * d, Y = a.Y + f.Y * d, Z = a.Z + f.Z * d } end
+local function wrap(d) return (d + 180.0) % 360.0 - 180.0 end
+local function flat(yaw) return { Pitch = 0.0, Yaw = yaw + 0.0, Roll = 0.0 } end
+
+-- first thing between two points; "who" is never hit itself
+local function trace(who, from, to, channel)
+    tools()
+    local hit = {}
+    if not KSL:LineTraceSingle(who, from, to, channel or 0, false, {}, 0, hit, true, WHITE, WHITE, 0.0) then return nil end
+    return num((hit.OutHit or hit).ImpactPoint)
+end
+
+local function spawnActor(p, path, at, how, owner, setup, rot, scale)
+    tools()
+    local cls = loadClass(path)
+    if not cls then return nil end
+    local tr = { Rotation = rot or { X = 0.0, Y = 0.0, Z = 0.0, W = 1.0 }, Translation = at,
+                 Scale3D = scale or { X = 1.0, Y = 1.0, Z = 1.0 } }
+    local a = GS:BeginDeferredActorSpawnFromClass(p, cls, tr, how, owner)
+    if not ok(a) then return nil end
+    if setup then setup(a) end
+    GS:FinishSpawningActor(a, tr)
+    return a
+end
+
+function M.floorBelow(p)
+    local l = num(p:K2_GetActorLocation())
+    return trace(p, l, { X = l.X, Y = l.Y, Z = l.Z - 20000 }) ~= nil
+end
+
+-- for buttons: the player if they're in a heist and host it, otherwise says why not
+local function hosting()
+    local p, pc = getPlayer()
+    if paused or not p then notify("Not in a heist"); return nil end
+    if not isHost(p) then notify(HOST_ONLY); return nil end
+    return p, pc
+end
+
+---------------------------------------------------------------- friends
+local PLAYERS = Boom.PLAYERS
+
+local function friendName(o)
+    local n = ""
+    pcall(function() local s = o.PlayerState.PlayerNamePrivate; n = type(s) == "string" and s or s:ToString() end)
+    n = n:gsub("[^\32-\126]", "?"):sub(1, 20)
+    return n:find("%S") and n or "Player"
+end
+
+local function eachFriend(p, fn)
+    local me = addr(p)
+    each(PLAYERS, function(o, a) if a ~= me and ok(o.PlayerState) then fn(o, a) end end)
+end
+
+-- for the list in the window: plain words and numbers only, no game objects
+function M.refreshFriends(p)
+    local l, me = {}, p:K2_GetActorLocation()
+    eachFriend(p, function(o)
+        local at = o:K2_GetActorLocation()
+        l[#l + 1] = { id = addr(o.PlayerState), name = friendName(o), down = o["Downed?"] == true, health = math.floor(o.Health),
+                      dist = math.floor(math.sqrt(dist2(me, at)) / 100) }
+    end)
+    table.sort(l, function(a, b) return a.name < b.name or a.name == b.name and a.id < b.id end)
+    M.friends = l
+    local there = false
+    for _, f in ipairs(l) do there = there or f.id == M.chosen end
+    if not there then M.chosen = l[1] and l[1].id or nil end
+end
+
+local function chosenFriend(p)
+    local res
+    eachFriend(p, function(o) if addr(o.PlayerState) == M.chosen then res = o end end)
+    if not res then notify(#M.friends == 0 and "Nobody else is here" or "Pick a friend first") end
+    return res
+end
+
+function M.goTo()
+    local p = getPlayer()
+    if paused or not p then return notify("Not in a heist") end
+    local f = chosenFriend(p)
+    if not f then return end
+    local t, yaw = num(f:K2_GetActorLocation()), f:K2_GetActorRotation().Yaw
+    local dest = { X = t.X - math.cos(math.rad(yaw)) * 110, Y = t.Y - math.sin(math.rad(yaw)) * 110, Z = t.Z + 20 }
+    if trace(f, t, dest) then dest = { X = t.X, Y = t.Y, Z = t.Z + 20 } end -- a wall behind them
+    if not p:K2_TeleportTo(dest, flat(yaw)) then p:K2_SetActorLocation({ X = t.X, Y = t.Y, Z = t.Z + 100 }, false, {}, true) end
+    notify("You're with " .. friendName(f))
+end
+
+-- a friend's own game decides where they stand, so it has to be asked to move them
+local function sendTo(f, dest, yaw)
+    local c = f.Controller
+    if not ok(c) then return false end
+    c:ClientSetLocation(dest, flat(yaw))
+    return true
+end
+
+local function bring(p, pc, list)
+    local me, yaw, n = num(p:K2_GetActorLocation()), pc:GetControlRotation().Yaw, 0
+    for i, f in ipairs(list) do
+        local a = math.rad(yaw + 360 * (i - 1) / #list)
+        local dest = { X = me.X + math.cos(a) * 130, Y = me.Y + math.sin(a) * 130, Z = me.Z + 20 }
+        if trace(p, me, dest) then dest = { X = me.X, Y = me.Y, Z = me.Z + 40 } end
+        if sendTo(f, dest, yaw) then
+            n = n + 1
+            local id = addr(f)
+            later(0.7, function() -- didn't fit there: once more, a bit higher
+                local o = find(PLAYERS, id)
+                if o and dist2(o:K2_GetActorLocation(), dest) > 400 ^ 2 then sendTo(o, { X = me.X, Y = me.Y, Z = me.Z + 100 }, yaw) end
+            end)
+        end
+    end
+    return n
+end
+
+function M.bringOne()
+    local p, pc = hosting()
+    local f = p and chosenFriend(p)
+    if f and bring(p, pc, { f }) == 1 then notify(friendName(f) .. " is here") end
+end
+
+function M.bringAll()
+    local p, pc = hosting()
+    if not p then return end
+    local l = {}
+    eachFriend(p, function(o) l[#l + 1] = o end)
+    local n = bring(p, pc, l)
+    notify(n == 0 and "Nobody else is here" or "Everybody is here")
+end
+
+function M.launch()
+    local p = hosting()
+    local f = p and chosenFriend(p)
+    if not f then return end
+    f:GiveImmunityLevel(20.0) -- the landing would knock them out
+    local l = num(f:K2_GetActorLocation())
+    if sendTo(f, { X = l.X, Y = l.Y, Z = l.Z + 2500 }, f:K2_GetActorRotation().Yaw) then notify(friendName(f) .. " is up in the air") end
+end
+
+local function getUp(f)
+    f:GiveImmunityLevel(3.0)
+    if f["Downed?"] then
+        -- their game only clears its own copy, this one counts for the guards and for losing
+        f["Downed?"] = false
+        f.Health = f.MaxHealth
+        f:ReviveClient()
+        pcall(function() f.SpottedHighlightcomponent:UnHighlightMesh() end)
+        f:ForceNetUpdate()
+    elseif f.Health < f.MaxHealth then
+        f.Health = f.MaxHealth
+    end
+end
+
+function M.healAll()
+    local p = hosting()
+    if not p then return end
+    if p["Downed?"] then Revive.now(p) else p.Health = p.MaxHealth end
+    eachFriend(p, getUp)
+    notify("Everybody is back on their feet")
+end
+
+-- friends who go down: up again after a moment, so everyone's game notices both
+local function friendsUp(p)
+    local now = os.clock()
+    eachFriend(p, function(f, a)
+        if not f["Downed?"] then M.downAt[a] = nil; return end
+        if not M.downAt[a] then
+            M.downAt[a] = now + (p["Downed?"] and 0.12 or 0.5)
+            f:ForceNetUpdate()
+        elseif now >= M.downAt[a] then
+            M.downAt[a] = nil
+            getUp(f)
+        end
+    end)
+end
+
+-- an ammo pack far below the floor that belongs to them: their game takes it by itself
+local function friendsAmmo(p)
+    eachFriend(p, function(f)
+        if f["Downed?"] or not ok(f.HoldingGun) then return end
+        local l = f:K2_GetActorLocation()
+        local a = spawnActor(p, "/Game/BP/NPC/NPC_ammopack.NPC_ammopack_C", { X = l.X, Y = l.Y, Z = l.Z - 1500 }, 1, f,
+            function(x) x.Amount = 2000 end)
+        if a then a:SetLifeSpan(4.0); a["Check player ammo"](a, f) end
+    end)
+end
+
+M.off.friendGod = function()
+    M.friendGodAt = nil
+    if S.god then M.godAt = nil end
+    local p = M.body()
+    if p and isHost(p) then each(PLAYERS, function(o) o:GiveImmunityLevel(0.05) end) end
+end
+
+---------------------------------------------------------------- aiming
+local function enemies()
+    if os.clock() >= (M.enemyAt or 0) then
+        M.enemyAt, M.enemies = os.clock() + 0.5, {}
+        each(ENEMY_CLASSES, function(o, a) if not Squad.isGuard(o) then M.enemies[#M.enemies + 1] = { o = o, a = a } end end)
+    end
+    return M.enemies
+end
+
+-- the enemy closest to the crosshair that you can really see, its head, and the angles to it
+local function target(pc, cone, keep)
+    local pcm = pc.PlayerCameraManager
+    local cam, cr = num(pcm:GetCameraLocation()), pcm:GetCameraRotation()
+    local list = {}
+    for _, e in ipairs(enemies()) do
+        if ok(e.o) and not e.o["Dead?"] then
+            local h = e.o.Mesh:GetSocketLocation(FName("Head"))
+            local x, y, z = h.X - cam.X, h.Y - cam.Y, h.Z + 8 - cam.Z
+            local t = { o = e.o, a = e.a, yaw = math.deg(math.atan(y, x)), pitch = math.deg(math.atan(z, math.sqrt(x * x + y * y))) }
+            t.off = math.sqrt(wrap(t.yaw - cr.Yaw) ^ 2 + wrap(t.pitch - cr.Pitch) ^ 2)
+            if e.a == keep and t.off < 25 then t.off = -1 end -- stay on the one you have
+            if t.off <= cone then list[#list + 1] = t end
+        end
+    end
+    table.sort(list, function(a, b) return a.off < b.off end)
+    for i = 1, math.min(3, #list) do
+        if pc:LineOfSightTo(list[i].o, { X = 0.0, Y = 0.0, Z = 0.0 }, false) then return list[i], cr end
+    end
+end
+
+local function aimLock(p, pc)
+    if not p["Aimed?"] or UI.open or not ok(p.HoldingGun) then M.aimAt, M.aimKeep = nil, nil; return end
+    M.aimAt = M.aimAt or os.clock() + 0.15 -- the view moves to the sights first
+    if os.clock() < M.aimAt then return end
+    local t, cr = target(pc, 15, M.aimKeep)
+    if not t then M.aimKeep, M.aimOff = nil, nil; return end
+    -- the sights don't point exactly where the player looks: learn the difference as we go
+    local ct = pc:GetControlRotation()
+    local off = M.aimOff or { p = 0.0, y = 0.0 }
+    off.p = math.max(-10, math.min(10, off.p * 0.7 + wrap(cr.Pitch - ct.Pitch) * 0.3))
+    off.y = math.max(-10, math.min(10, off.y * 0.7 + wrap(cr.Yaw - ct.Yaw) * 0.3))
+    M.aimOff, M.aimKeep = off, t.a
+    local pitch = wrap(ct.Pitch) + wrap(t.pitch - off.p - ct.Pitch) * 0.35
+    local yaw = ct.Yaw + wrap(t.yaw - off.y - ct.Yaw) * 0.35
+    pc:SetControlRotation({ Pitch = math.max(-75.0, math.min(75.0, pitch)), Yaw = yaw + 0.0, Roll = 0.0 })
+end
+
+-- every bullet you fire also lands on the enemy nearest to the crosshair
+local function magicBullets(p, pc)
+    local n = M.hits
+    M.hits = 0
+    if n == 0 or not isHost(p) or not ok(p.HoldingGun) then return end
+    local t = target(pc, 12)
+    local cdo = t and getCDO(p.HoldingGun)
+    if not cdo then return end
+    local dmg = math.floor(math.min(cdo.Damage * 8, 100000)) -- what a headshot does
+    for _ = 1, n do
+        if t.o["Dead?"] then break end
+        t.o:TakeDamage(dmg, p)
+    end
+end
+
+M.BULLETS = { 1, 2, 4, 8 }
+local function moreBullets(p, gun)
+    local mult = M.BULLETS[S.bulletsIdx]
+    if mult == 1 and not M.extraBullets then return end
+    local cdo = getCDO(gun)
+    if not cdo then return end
+    local base = math.max(1, cdo.BulletAmount)
+    -- each one is worked out and sent by itself, so there's a limit
+    local cap = math.max(base, S.rapid and 4 or 20)
+    local want = math.max(base, math.min(base * math.min(mult, isHost(p) and 8 or 4), cap))
+    if gun.BulletAmount ~= want then gun.BulletAmount = want end
+    if not S.norecoil then
+        local spread = mult > 1 and math.max(cdo.AddedSpread, 3.0) or cdo.AddedSpread
+        if math.abs(gun.AddedSpread - spread) > 0.001 then gun.AddedSpread = spread end
+    end
+    if mult > 1 then M.extraBullets = true
+    elseif not S.norecoil then M.extraBullets = nil end -- otherwise the spread still has to be put back
+end
+
+---------------------------------------------------------------- a gun for this heist
+local PARTS = "/Game/BP/Guns/Attachments/"
+-- name, gun, magazine, sights: how the game's shop sells them
+M.GUNS = {
+    { "LC4", "Rifle_LC4", "LC4_base", "LC4_Iron" },       { "MK-47", "Rifle_MK47", "MK47_base", "MK47/Attachment_scope_MK47_iron" },
+    { "TACR-H", "Rifle_TACRH", "LC4_base", "TACRH_Iron_2" }, { "B46D", "Rifle_B46D", "LC4_base", "base" },
+    { "IM1-G", "IM1", "LC4_base", "IM1_Iron" },           { "BPR-28", "Rifle_BPR28", "LC4_base", "BPR28_Iron" },
+    { "SPR-12", "Rifle_SPR12", "SPR12_base", "SPR12_Iron" }, { "N1A", "Rifle_N1A", "SPR12_base", "N1A_Iron" },
+    { "L245", "Rifle_L245", "base", "base" },             { "CX-9", "Rifle_CX9", "CX9_base", "CX9_Iron" },
+    { "SP5", "Rifle_SP5", "CX9_base", "SP5_Iron" },       { "MS 950", "MS950", "base", "MS950_Iron" },
+    { "XN-1070", "XN-1070", "base", "XN1070_Iron" },      { "Sawed off", "SawedOff", "base", "base" },
+    { "11A1", "Pistol_11A1", "UP92_Base", "base" },       { "GT17", "Pistol_GT17", "KXUPP_Base", "KXUPP_Iron" },
+    { "KX-UPP", "Pistol_KXUSP", "KXUPP_Base", "KXUPP_Iron" }, { "UP92", "Pistol_UP92", "UP92_Base", "base" },
+    { "UP99", "Pistol_UP99", "UP92_Base", "UP99_Iron" },  { "ZM 48", "Pistol_ZM48", "base", "base" },
+}
+M.gunNames = {}
+for i, g in ipairs(M.GUNS) do M.gunNames[i] = g[1] end
+local ATTACHED = "Attachment_4_B5F37AE547CFF65EE807728019EEA4F8"
+
+local function part(kind, name)
+    local file = name:match("[^/]+$")
+    if not name:find("/") then file = "Attachment_" .. (kind == "Mag" and "mag" or kind == "Scope" and "scope" or kind) .. "_" .. name; name = file end
+    return loadClass(PARTS .. kind .. "/" .. name .. "." .. file .. "_C")
+end
+
+function M.giveGun()
+    local p = hosting()
+    if not p then return end
+    if not p.Loaded then return notify("Pick up your gear first") end
+    for _, busy in ipairs({ "Downed?", "Reviving?", "SwitchingGun?", "Reloading?", "Vaulting?" }) do
+        if p[busy] then return notify("Not right now, try again in a second") end
+    end
+    local g = M.GUNS[S.gunIdx]
+    local cls = loadClass("/Game/BP/Guns/" .. g[2] .. "." .. g[2] .. "_C")
+    local parts = { part("Barrel", "base"), part("Grip", "base"), part("Light", "base"), part("Mag", g[3]), part("Scope", g[4]) }
+    if not cls or #parts ~= 5 then return notify("Could not load the " .. g[1]) end
+    local before = p.EquippedSlot
+    local slot = before > 1 and 0 or before
+    local i = slot + 1
+    if #p.EquippedGuns < i or #p.GunAttachments < i or #p.GunAmmos < i or #p.ReserveAmmo < i then return notify("Pick up your gear first") end
+    local on = p.GunAttachments[i][ATTACHED]
+    if #on ~= 5 then return notify("Can't swap this gun") end
+    local want = cls:GetFullName()
+    pcall(function() p.EquippedGuns[i] = cls end)
+    local good, now = pcall(function() return p.EquippedGuns[i]:GetFullName() end)
+    if not good or now ~= want then
+        log("gun swap didn't stick: " .. tostring(now))
+        return notify("Can't swap this gun")
+    end
+    for k = 1, 5 do on[k] = parts[k] end
+    local mag = math.max(1, (StaticFindObject("/Game/BP/Guns/" .. g[2] .. ".Default__" .. g[2] .. "_C") or {}).MagSize or 10)
+    p.GunAmmos[i], p.ReserveAmmo[i] = mag, mag * 5
+    pcall(function()
+        p:FlushNetDormancy()
+        if not ok(Squad.push) then Squad.push = StaticFindObject("/Script/Engine.Default__NetPushModelHelpers") end
+        Squad.push:MarkPropertyDirtyFromRepIndex(p, 26, FName("EquippedGuns"))
+        Squad.push:MarkPropertyDirtyFromRepIndex(p, 36, FName("GunAttachments"))
+    end)
+    p.EquippedSlot = 2 -- the game only switches to a gun you aren't holding yet
+    p:SwitchGunEvent(slot)
+    if p.EquippedSlot ~= slot then
+        p.EquippedSlot = before
+        return notify("Not right now, try again in a second")
+    end
+    M.fillGunAt = os.clock() + 1.2
+    notify(g[1] .. " is yours for this heist")
+end
+
+---------------------------------------------------------------- police and alarm
+local POLICE = { "NPC_Police_base_C", "NPC_Police_regular_C", "NPC_Police_Swat_C", "NPC_Police_Shield_C", "NPC_Police_Helmet_C",
+                 "NPC_Police_Juggernaut_C", "NPC_Police_BlindingShield_C", "NPC_Interceptor_C", "NPC_PowerboxDefuser_C" }
+local SPAWNER = { "PoliceWaveSpawner_C" }
+
+local function noPolice(p)
+    M.policeBase = nil
+    each(SPAWNER, function(s) if s.MaxPoliceAmount ~= -1 then s.MaxPoliceAmount = -1 end end)
+    each(POLICE, function(e, a) if not Squad.members[a] then e:K2_DestroyActor() end end)
+    each({ "BP_NPC_GhoulPolice_C" }, function(e, a) if not e["Dead?"] and not Squad.members[a] then e:TakeDamage(100000, p) end end)
+end
+
+local function policeBack()
+    local base = M.policeBase
+    M.policeBase, Squad.waveWritten = nil, nil -- the bodyguards' extra room gets added again by itself
+    each(SPAWNER, function(s) s.MaxPoliceAmount = base end)
+end
+
+M.off.noPolice = function()
+    local p = M.body()
+    if not p or not isHost(p) then return end
+    Squad.waveWritten = nil
+    each(SPAWNER, function(s) -- how the game works out its own limit
+        s.MaxPoliceAmount = s["CopsAlerted?"] and math.floor(math.min(20, math.max(8, s.Players * 5)) * s.MaxSpawnMultiplier + 0.5) or 10
+    end)
+end
+
+-- no alarm and nobody to call. The game brings both back with the next level
+local function noAlarm()
+    each({ "AlarmBP_C" }, function(a) if a["AlarmEnabled?"] then a:DeactivateAlarm() end end)
+    each(SPAWNER, function(s) s:K2_DestroyActor() end)
+end
+M.off.noAlarm = function() notify("The alarm works again from the next level on") end
+
+function M.sendPolice()
+    if not hosting() then return end
+    if S.noPolice or S.noAlarm then return notify("Switch \"" .. (S.noPolice and "No police" or "No alarm") .. "\" off first") end
+    local sp = findAll(SPAWNER)[1]
+    if not sp then return notify("No police on this map") end
+    if os.clock() < (M.policeAt or 0) then return notify("They're already on their way") end
+    if not sp["CopsAlerted?"] then
+        for _, c in ipairs(findAll({ "AlertComponent_C" })) do
+            pcall(function() c:AlertAllGuards("Somebody called the police on purpose") end)
+            if sp["CopsAlerted?"] then break end
+        end
+    end
+    -- the limit without the extra room for the cops you spawned yourself
+    M.policeBase = M.policeBase or (Squad.waveWritten and sp.MaxPoliceAmount == Squad.waveWritten and Squad.waveBase) or sp.MaxPoliceAmount
+    M.policeTill = os.clock() + 30
+    sp.MaxPoliceAmount = 30
+    if sp.WaveNumber < 3 then sp.WaveNumber = 3 end
+    sp:ForceNewWave()
+    sp.CurrentWaveRemain = 30 -- after the line above, which works out its own number
+    sp:SpawnSpecialPolice()
+    M.policeAt = os.clock() + 20
+    notify("Up to 30 cops are coming")
+end
+
+local LASERS = { "LaserBeams_C" }
+local function lasersOff()
+    each(LASERS, function(l, a) if l["Activated?"] then l:Activate(); M.lasers[a] = not M.vaultLasers[a] or nil end end) -- "puzzle solved"
+    each({ "CountdownClock_C" }, function(c) -- casino: at 0 this clock switches them back on
+        if c.CurrentCountdown > 0 and c.CurrentCountdown < 5 then c.CurrentCountdown = c.CountdownStart end
+    end)
+end
+M.off.lasers = function()
+    each(LASERS, function(l, a) if M.lasers[a] and not l["Activated?"] then l:Reset() end end)
+    M.lasers = {}
+end
+
+local AREAS = { "RestrictedAreaVolume_C" }
+local function openAreas()
+    each(AREAS, function(r, a)
+        local now = r.Box:GetCollisionEnabled()
+        if now ~= 0 then M.areas[a] = now; r.Box:SetCollisionEnabled(0) end
+    end)
+    each(PLAYERS, function(o) if o["InWarning?"] then o:ExitWarningArea(true) end end)
+end
+M.off.staff = function()
+    each(AREAS, function(r, a) if M.areas[a] then r.Box:SetCollisionEnabled(M.areas[a]) end end)
+    M.areas = {}
+end
+
+function M.openVaults()
+    if not hosting() then return end
+    local n = 0
+    -- Harbour: lasers right behind the container doors
+    each(LASERS, function(l, a)
+        local par = l:GetParentActor()
+        if l["Activated?"] and ok(par) and className(par) == "BP_container_C" then l:Activate(); M.lasers[a] = nil; M.vaultLasers[a] = true end
+        if M.lasers[a] and ok(par) and className(par) == "BP_container_C" then M.lasers[a] = nil end -- stays off now
+    end)
+    each({ "VaultDoor_C", "VaultDefault_C", "Vault_DoorRectangle_C" }, function(v) if not v["Open?"] then v:OpenVault(); n = n + 1 end end)
+    each({ "GarageDoor_C", "BP_BookshelfDoor_C" }, function(g)
+        if not g["Open?"] and not g["Opening?"] then g.AfterOpenCloseDelay = 0.0; g:ForceOpen(); n = n + 1 end
+    end)
+    each({ "BP_containerDoors_C" }, function(d, a) if not M.opened[a] then M.opened[a] = true; d:OpenDoors(); n = n + 1 end end)
+    notify(n == 0 and "No vaults or gates to open here" or "Vaults and gates opened: " .. n)
+end
+
+-- a few at a time, or the game stutters
+local TIE = "BndEvt__Civilian_NPC_InteractComponent_K2Node_ComponentBoundEvent_4_Interact__DelegateSignature"
+function M.tie(on)
+    if not hosting() then return end
+    M.tying = { on = on, n = 0 }
+end
+local function tieSome(p)
+    local n = 0
+    each(CIVILIAN_CLASSES, function(c)
+        if n >= 5 or c["Dead?"] or (c["TiedUp?"] == true) == M.tying.on then return end
+        n = n + 1
+        if M.tying.on then
+            c[TIE](c, p, c.Mesh)
+            c.CharacterMovement.MaxWalkSpeed = 0.0
+        else
+            c["TiedUp?"] = false
+            c:StopScared()
+            c:SetTieUpName()
+        end
+    end)
+    M.tying.n, M.tying.rounds = M.tying.n + n, (M.tying.rounds or 0) + 1
+    if n == 0 or M.tying.rounds > 60 then
+        local t = M.tying
+        M.tying = nil
+        notify(t.n == 0 and (t.on and "No civilians to tie up" or "Nobody is tied up") or (t.on and "Civilians tied up: " or "Civilians let go: ") .. t.n)
+    end
+end
+
+---------------------------------------------------------------- what to find: cards, codes, scanners
+function M.scanThings(add)
+    local names, code = {}, nil
+    each({ "Item_Keycard_C" }, function(o)
+        local n = o["Keycard name"]:ToString()
+        names[o.KeycardNumber] = n
+        add(o, n:find("%S") and n or "Keycard")
+    end)
+    each({ "BP_HackingPoint_C" }, function(o)
+        if o.KeycardNumber >= 0 and not o["HasHacked?"] and not o["Disabled?"] then add(o, "Scanner, " .. (names[o.KeycardNumber] or "keycard")) end
+    end)
+    local function codeFrom(classes, prop)
+        each(classes, function(o)
+            local c = o[prop]
+            c = type(c) == "string" and c or c:ToString()
+            if not code and c:find("^%d%d%d%d$") then code = c end
+        end)
+    end
+    codeFrom({ "BP_PasswordNote_C" }, "Password")
+    codeFrom({ "ContainerSpawnManager_C" }, "Password")
+    local p = getPlayer()
+    if p and isHost(p) then codeFrom({ "BP_TypeableKeypad_C" }, "CorrectCode") end -- a friend's game has its own wrong one
+    each({ "BP_TypeableKeypad_C" }, function(o) add(o, code and "Keypad, code " .. code or "Keypad") end)
+    each({ "BP_PasswordNote_C" }, function(o) add(o, code and "Note, code " .. code or "Note") end)
+    each({ "VaultDoor_C", "VaultDefault_C", "Vault_DoorRectangle_C" }, function(o) if not o["Open?"] then add(o, "Vault") end end)
+    each({ "BP_Powerbox_C" }, function(o) if not o["Destroyed?"] then add(o, "Power box") end end)
+    each({ "BP_PowerSwitch_C" }, function(o) if not o["Switched?"] then add(o, "Alarm switch") end end)
+    each({ "GuardPhone_C" }, function(o) if o["Active?"] then add(o, "Guard phone, " .. math.max(0, math.floor(o.SecondsToAlert)) .. " s left") end end)
+    each({ "BP_Pad_Lock_Key_C" }, function(o) add(o, "Padlock key") end)
+    each({ "BP_BookshelfDoor_Book_C" }, function(o) add(o, "Secret door book") end)
+end
+
+function M.scanFriends(p, add) eachFriend(p, function(o) add(o, friendName(o)) end) end
+
+---------------------------------------------------------------- fun
+M.GRAVITY = { { label = "Normal", k = 1.0 }, { label = "Low", k = 0.35 }, { label = "Moon", k = 0.17 }, { label = "Heavy", k = 2.0 } }
+local function gravity()
+    local k = M.GRAVITY[S.gravIdx].k
+    if k == 1.0 and not M.gravityOn then return end
+    each({ "WorldSettings" }, function(ws, a)
+        if ws:GetFullName():find("Default__") then return end
+        local now = ws.WorldGravityZ
+        M.gravBase[a] = M.gravBase[a] or (now ~= 0 and now or -980.0)
+        local want = M.gravBase[a] * k
+        if math.abs(now - want) > 0.5 then
+            pcall(function() ws.bWorldGravitySet = true end)
+            ws.WorldGravityZ = want
+            pcall(function() ws:ForceNetUpdate() end)
+        end
+    end)
+    M.gravityOn = k ~= 1.0
+end
+
+M.PEOPLE = { { label = "Normal", k = 1.0 }, { label = "Tiny", k = 0.5 }, { label = "Big", k = 1.5 }, { label = "Giant", k = 2.0 } }
+local function everybody(fn) each(ENEMY_CLASSES, fn); each(CIVILIAN_CLASSES, fn) end
+local function peopleSize()
+    local k = M.PEOPLE[S.sizeIdx].k
+    if k == 1.0 and next(M.sized) == nil then return end
+    everybody(function(n, a)
+        if n["Dead?"] then return end
+        local d = M.sized[a]
+        if d and math.abs(n.Mesh.RelativeScale3D.X - d.base.X * d.k) > 0.01 then d = nil end -- somebody new in the same place
+        if k == 1.0 and not d then return end
+        if not d then
+            d = { base = num(n.Mesh.RelativeScale3D), k = 1.0 }
+            M.sized[a] = d
+            pcall(function() n.Mesh:SetIsReplicated(true) end)
+        end
+        if d.k ~= k then
+            n.Mesh:SetRelativeScale3D({ X = d.base.X * k, Y = d.base.Y * k, Z = d.base.Z * k })
+            d.k = k
+        end
+    end)
+    if k == 1.0 then M.sized = {} end
+end
+
+local function push(p, pc)
+    if os.clock() < (M.pushAt or 0) then return end
+    M.pushAt = os.clock() + 0.5
+    if S.freeze then return notify("Turn off \"Freeze everyone\" first") end
+    tools()
+    local me, f = num(p:K2_GetActorLocation()), KML:GetForwardVector(flat(pc:GetControlRotation().Yaw))
+    everybody(function(o)
+        if Squad.isGuard(o) then return end
+        local l = o:K2_GetActorLocation()
+        local x, y, z = l.X - me.X, l.Y - me.Y, l.Z - me.Z
+        local len = math.sqrt(x * x + y * y + z * z)
+        if len < 1 or len > 800 or (x * f.X + y * f.Y) / len < 0.5 then return end
+        local v = { X = f.X * 1400.0, Y = f.Y * 1400.0, Z = 600.0 }
+        if o["Dead?"] then return o.Mesh:SetAllPhysicsLinearVelocity(v, true) end
+        o:LaunchCharacter(v, true, true)
+        -- the slow shield cops and the juggernaut would come out of this running
+        if className(o):find("^NPC_Police") and not o["HeadStunned?"] and o.CharacterMovement.MaxWalkSpeed >= 390 then o:HeadStun() end
+    end)
+end
+
+function M.launchAll()
+    local p = hosting()
+    if not p then return end
+    if S.freeze then return notify("Turn off \"Freeze everyone\" first") end
+    local n = 0
+    everybody(function(o)
+        if o["Dead?"] or Squad.isGuard(o) then return end
+        o:LaunchCharacter({ X = 0.0, Y = 0.0, Z = 1500.0 }, true, true)
+        n = n + 1
+    end)
+    notify(n == 0 and "Nobody here" or "There they go")
+end
+
+-- gravity gun: E picks up what you look at and lets go again, Q throws it
+-- (not duffel bags: what's inside would stay behind)
+local CARRY = { "BP_Explosive_PropaneTank_C", "BP_replicatedPhysicsItem_C" }
+local function heldObject()
+    local h = M.held
+    local o = h and find({ h.cls }, h.a)
+    if h and (not o or h.npc and o["Dead?"]) then M.held = nil; return nil end
+    return o, h
+end
+
+local function letGo(throw)
+    local o, h = heldObject()
+    M.held = nil
+    if not o then return end
+    if h.npc then
+        o.CharacterMovement:SetMovementMode(3, 0)
+        if throw then o:LaunchCharacter({ X = throw.X * 2500.0, Y = throw.Y * 2500.0, Z = throw.Z * 2500.0 + 300.0 }, true, true) end
+    else
+        local r = o.RootComponent
+        r:SetSimulatePhysics(true) -- the game switches this off for things lying still: it would hang in the air
+        r:SetNotifyRigidBodyCollision(true)
+        if throw then r:SetPhysicsLinearVelocity({ X = throw.X * 2500.0, Y = throw.Y * 2500.0, Z = throw.Z * 2500.0 }, false, FName("None")) end
+    end
+end
+M.off.grab = function() letGo() end
+
+local function pickUp(p, pc, cam, f)
+    local best, bestOff = nil, 80
+    local function try_(o, npc)
+        local l = o:K2_GetActorLocation()
+        local x, y, z = l.X - cam.X, l.Y - cam.Y, l.Z - cam.Z
+        local t = x * f.X + y * f.Y + z * f.Z
+        if t <= 0 or t > 3000 then return end
+        local off = math.sqrt((x - f.X * t) ^ 2 + (y - f.Y * t) ^ 2 + (z - f.Z * t) ^ 2)
+        if off < bestOff and pc:LineOfSightTo(o, { X = 0.0, Y = 0.0, Z = 0.0 }, false) then best, bestOff = { o = o, npc = npc }, off end
+    end
+    everybody(function(o) if not o["Dead?"] and not Squad.isGuard(o) then try_(o, true) end end)
+    for _, o in ipairs(freeLoot()) do pcall(try_, o, false) end
+    each(CARRY, function(o)
+        local pic
+        pcall(function() pic = o.PickupItemComponent end)
+        if not ok(o:GetAttachParentActor()) and not (ok(pic) and pic["Picked up?"]) then try_(o, false) end
+    end)
+    if not best then return notify("Nothing there to pick up") end
+    M.held = { cls = className(best.o), a = addr(best.o), npc = best.npc }
+end
+
+local function gravityGun(p, pc, pick, throw)
+    tools()
+    local cam, f = num(pc.PlayerCameraManager:GetCameraLocation()), num(KML:GetForwardVector(pc:GetControlRotation()))
+    if M.cam then cam = num(p.Camera:K2_GetComponentLocation()) end -- third person: from your head, not from behind you
+    if p["Downed?"] then return letGo() end
+    if throw and M.held then return letGo(f) end
+    if pick then if M.held then return letGo() else pickUp(p, pc, cam, f) end end
+    local o, h = heldObject()
+    if not o then return end
+    local dist = h.npc and 350 or 250
+    local wall = trace(o, along(cam, f, 60), along(cam, f, dist + 40)) -- from just outside your own head
+    if wall then dist = math.max(80, math.min(dist, math.sqrt(dist2(cam, wall)) - 40)) end
+    local at = along(cam, f, dist)
+    if h.npc then
+        local cm = o.CharacterMovement
+        if cm.MovementMode ~= 0 then cm:SetMovementMode(0, 0) end
+        o:K2_SetActorLocation(at, false, {}, true)
+    else
+        moveActor(o, at.X, at.Y, at.Z)
+    end
+end
+
+local function showBoom(p, at) -- looks and sounds like one, does nothing
+    local e = spawnActor(p, "/Game/BP/Explosives/Explosive_NoMesh.Explosive_NoMesh_C", at, 1, nil)
+    if e then e:ExplodeMulti(); e:K2_DestroyActor() end
+end
+
+function M.fireworks()
+    if not hosting() then return end
+    M.showUntil = os.clock() + 10
+    notify("Look up")
+end
+
+-- money from the sky, worth nothing. Cleans up after itself
+local function loose(o)
+    local pic = o.PickupItemComponent
+    return not ok(o:GetAttachParentActor()) and not (ok(pic) and pic["Picked up?"])
+end
+local function dropRain(count)
+    if #M.rain <= count then return end
+    local gone = {}
+    while #M.rain > count do gone[table.remove(M.rain, 1)] = true end
+    each({ "Money_base_C" }, function(o, a) if gone[a] and loose(o) then o:K2_DestroyActor(); bonus[a] = nil end end)
+end
+function M.makeItRain()
+    if not hosting() then return end
+    M.rainUntil = os.clock() + 15
+    notify("It's worth nothing, but it looks good")
+end
+local function rainStep(p)
+    local me = num(p:K2_GetActorLocation())
+    local x, y = me.X + math.random(-600, 600), me.Y + math.random(-600, 600)
+    local roof = trace(p, { X = x, Y = y, Z = me.Z + 50 }, { X = x, Y = y, Z = me.Z + 1200 })
+    local z = roof and roof.Z - 60 or me.Z + 1000
+    if z < me.Z + 80 then return end
+    local t = math.random() * math.pi
+    local a = spawnActor(p, V .. "Money_base.Money_base_C", { X = x, Y = y, Z = z }, 2, nil,
+        function(o) o.Value, o.EXP = 0, 0.0 end, { X = 0.0, Y = 0.0, Z = math.sin(t), W = math.cos(t) })
+    if not a then return end
+    a.Value, a.EXP = 0, 0.0
+    bonus[addr(a)] = true -- not loot: nothing multiplies or moves it
+    M.rain[#M.rain + 1] = addr(a)
+    dropRain(75)
+end
+
+-- whatever a button started and is still going on
+function M.stopShow()
+    M.showUntil, M.rainUntil, M.tying = nil, nil, nil
+    dropRain(0)
+end
+
+local DANCERS = { "Civilian_NPC_C", "NPC_Civilian_CustomClothes_C", "NPC_Guard_C" }
+local DANCE = "/Game/Animation/Emote/Rumba_Dancing.Rumba_Dancing"
+local function party()
+    local now = os.clock()
+    local first = M.danceAt == nil
+    each(DANCERS, function(n, a)
+        if n["Dead?"] or Squad.members[a] then return end
+        local guard = className(n) == "NPC_Guard_C"
+        if not guard and (n["TiedUp?"] or n["Scared?"]) then return end
+        local cm = n.CharacterMovement
+        if cm.MaxWalkSpeed ~= 0 then M.dancers[a] = cm.MaxWalkSpeed; cm.MaxWalkSpeed = 0.0; cm:StopMovementImmediately() end
+    end)
+    if first then
+        M.danceAt = now + 0.3
+        each(PLAYERS, function(o) if not o["Downed?"] and not o["Dancing?"] and not ok(o.HoldingActor) and ok(o.Emote) then o:Dance() end end)
+    end
+    if now < M.danceAt then return end
+    M.danceAt = now + 2.3 -- one round of the dance
+    local anim = loadClass(DANCE)
+    if not anim then return end
+    each(DANCERS, function(n, a)
+        if M.dancers[a] and not n["Dead?"] then n:PlayAnimGesture(anim, className(n) ~= "NPC_Guard_C") end
+    end)
+end
+M.off.party = function()
+    each(DANCERS, function(n, a)
+        local speed = M.dancers[a]
+        if not speed then return end
+        n:StopAnimGesture()
+        local tied = false
+        pcall(function() tied = n["TiedUp?"] == true or n["Scared?"] == true end)
+        if not tied and n.CharacterMovement.MaxWalkSpeed == 0 then n.CharacterMovement.MaxWalkSpeed = speed end
+    end)
+    each(PLAYERS, function(o) if o["Dancing?"] then o:StopDance() end end)
+    M.dancers, M.danceAt = {}, nil
+end
+
+---------------------------------------------------------------- moving and reaching
+M.off.easy = function()
+    local p = M.body()
+    restore({ MaxWalkSpeedCrouched = true })
+    if not p then return end
+    if M.dragSprint then p:SprintServer(false); M.dragSprint = nil end
+    local cm = p.CharacterMovement
+    speedTrack[addr(cm)] = nil
+    cm.MaxWalkSpeed = p["Aimed?"] and 150.0 or p["Sprinting?"] and 525.0 or 350.0
+end
+
+local function easyMove(p, pc)
+    local cm = p.CharacterMovement
+    if p["Slowed?"] then p["Slowed?"] = false end
+    setWithOrig(cm, "MaxWalkSpeedCrouched", 390.0 * SPEEDS[S.speedIdx]) -- guards hear you from 400 on
+    local dragging = not p["Downed?"] and ok(p.PhysicsHandle) and ok(p.PhysicsHandle:GetGrabbedComponent())
+    local run = dragging and keyDown(pc, "LeftShift") or false
+    if run and not M.dragSprint then
+        M.dragSprint = true
+        p:SprintServer(true)
+        cm.MaxWalkSpeed = 525.0
+    elseif not run and M.dragSprint then
+        M.dragSprint = nil
+        p:SprintServer(false)
+        cm.MaxWalkSpeed = 350.0
+    end
+    local jump = dragging and keyDown(pc, "SpaceBar") or false
+    if jump and not M.wasJump then p:Jump() end
+    M.wasJump = jump
+end
+
+local function longReach(p, pc)
+    local down = p["LeftMouseDown?"] == true
+    local click = down and not M.wasClick
+    M.wasClick = down
+    if not click or UI.open or not p["Unarmed?"] or p["Downed?"] or p["Reviving?"] or ok(p.HoldingActor) then return end
+    tools()
+    local c = p.Camera
+    local from, f = num(c:K2_GetComponentLocation()), num(KML:GetForwardVector(pc:GetControlRotation()))
+    local at = trace(p, from, along(from, f, 2000))
+    local dist = at and math.sqrt(dist2(from, at)) or 0
+    if dist <= 190 then return end -- the game's own arm is long enough
+    local rel = num(c.RelativeLocation)
+    pcall(function() c:K2_SetWorldLocation(along(at, f, -80), false, {}, true); p:Interact() end)
+    c:K2_SetRelativeLocation(rel, false, {}, true)
+    -- heavy things and bodies would come flying at you
+    if dist > 400 and ok(p.PhysicsHandle) and ok(p.PhysicsHandle:GetGrabbedComponent()) then p:ReleaseItemEvent() end
+end
+
+---------------------------------------------------------------- view
+local EYES = { X = 5.0657, Y = -13.3156, Z = 15.9154 } -- where the game has the player's camera
+
+local function thirdCam(pc)
+    if not M.cam then return nil end
+    local vt = pc:GetViewTarget()
+    if ok(vt) and addr(vt) == M.cam then return vt, vt end
+    return find({ "CameraActor" }, M.cam), vt
+end
+
+M.off.third = function()
+    local p, pc = M.body()
+    if p then p.Camera:K2_SetRelativeLocation(M.eyes or EYES, false, {}, true) end
+    local cam, vt
+    if pc then cam, vt = thirdCam(pc) end
+    if cam then
+        if p and vt and addr(vt) == M.cam then pc:SetViewTargetWithBlend(p, 0.1, 0, 0.0, false) end
+        cam:K2_DestroyActor()
+    end
+    M.cam = nil
+end
+
+local function third()
+    local p, pc = getPlayer()
+    if not p then return end
+    tools()
+    local cam, vt = thirdCam(pc)
+    if not cam then
+        M.eyes = M.eyes or num(p.Camera.RelativeLocation)
+        cam = spawnActor(p, "/Script/Engine.CameraActor", num(p:K2_GetActorLocation()), 1, nil)
+        if not cam then S.third = false; return notify("Third person doesn't work here") end
+        M.cam, vt = addr(cam), pc:GetViewTarget()
+        local cc = cam.CameraComponent
+        cc.bConstrainAspectRatio = false
+        cc:SetFieldOfView(p.Camera.FieldOfView)
+    end
+    local rot = pc:GetControlRotation()
+    rot = { Pitch = rot.Pitch + 0.0, Yaw = rot.Yaw + 0.0, Roll = 0.0 }
+    local f, r, l = num(KML:GetForwardVector(rot)), num(KML:GetRightVector(rot)), num(p:K2_GetActorLocation())
+    local head = { X = l.X, Y = l.Y, Z = l.Z + 60 }
+    local want = along(along(head, f, -250), r, 35)
+    want.Z = want.Z + 10
+    local wall = trace(p, head, want)
+    if wall then want = { X = head.X + (wall.X - head.X) * 0.85, Y = head.Y + (wall.Y - head.Y) * 0.85, Z = head.Z + (wall.Z - head.Z) * 0.85 } end
+    cam:K2_SetActorLocationAndRotation(want, rot, false, {}, true)
+    local mine = ok(vt) and addr(vt) == M.cam
+    if ok(vt) and addr(vt) == addr(p) then pc:SetViewTargetWithBlend(cam, 0.1, 0, 0.0, false) end -- leave gun sights alone
+    if mine then
+        -- the game reaches for things from its own camera: put that on the line you're looking along
+        local h = p.Mesh:GetSocketLocation(FName("Head"))
+        local d = (h.X - want.X) * f.X + (h.Y - want.Y) * f.Y + (h.Z - want.Z) * f.Z
+        p.Camera:K2_SetWorldLocation(along(want, f, d), false, {}, true)
+    else
+        p.Camera:K2_SetRelativeLocation(M.eyes, false, {}, true)
+    end
+end
+
+-- 30 times a second looks choppy for a camera, so this one runs with every picture
+local function startFrames()
+    if M.framesOn then return end
+    M.framesOn = true
+    local function step()
+        if S.third and not paused and not retired() then try(third) end
+    end
+    if LoopInGameThreadAfterFrames and pcall(LoopInGameThreadAfterFrames, 1, step) then return end
+    M.slowCamera = step -- not available: better choppy than nothing
+end
+
+M.FOVS = { "Normal", "100", "120", "140" }
+local function fov(p, pc)
+    local zoom = S.zoom and not p["Aimed?"] and keyDown(pc, "Z")
+    if S.fovIdx == 1 and not zoom and not M.fovOn then return end
+    local base = tonumber(M.FOVS[S.fovIdx])
+    if not base then pcall(function() base = pc.SettingsStruct["Fieldofview_14_808F13E44623926AC07037B37F9B45C6"] end) end
+    if type(base) ~= "number" or base < 60 then base = 90.0 end
+    local goal = zoom and 25.0 or base
+    local cams, there = { p.Camera }, true
+    local c = thirdCam(pc)
+    if c then cams[2] = c.CameraComponent end
+    for _, x in ipairs(cams) do
+        local cur = x.FieldOfView
+        if math.abs(cur - goal) > 0.1 then
+            local nextOne = cur + (goal - cur) * 0.4
+            if math.abs(nextOne - goal) < 0.5 then nextOne = goal else there = false end
+            x:SetFieldOfView(nextOne + 0.0)
+        end
+    end
+    M.fovOn = S.fovIdx ~= 1 or zoom or not there
+end
+
+M.BRIGHT = { { label = "Normal", k = 0.0 }, { label = "+1", k = 1.0 }, { label = "+2", k = 2.0 }, { label = "+3", k = 3.5 } }
+local function bright()
+    local k = M.BRIGHT[S.brightIdx].k
+    if k == 0 and not M.brightOn then return end
+    each({ "PostProcessVolume" }, function(v, a)
+        local s = v.Settings
+        if not s.bOverride_AutoExposureBias then return end
+        M.lightBase[a] = M.lightBase[a] or s.AutoExposureBias + 0.0
+        local want = M.lightBase[a] + k
+        if math.abs(s.AutoExposureBias - want) > 0.01 then s.AutoExposureBias = want end
+    end)
+    each({ "ExponentialHeightFog" }, function(f) f.Component:SetVisibility(k == 0, false) end)
+    M.brightOn = k ~= 0
+end
+
+---------------------------------------------------------------- running all of it
+-- slow motion while aiming; works together with the game speed setting
+function M.timeFactor(p)
+    if S.slowAim and p and p["Aimed?"] == true and not p["Downed?"] and isHost(p) then return 0.3 end
+    return 1.0
+end
+
+-- what goes on for the lobby even while you sit at the security cameras
+function M.lobby(p)
+    local now = os.clock()
+    for i = #M.todo, 1, -1 do
+        if now >= M.todo[i].at then try(table.remove(M.todo, i).fn) end
+    end
+    if not isHost(p) then return end
+    if M.policeBase and now > M.policeTill then try(policeBack) end
+    if S.friendUp then try(friendsUp, p) end
+    if M.tying and now >= (M.tieAt or 0) then M.tieAt = now + 0.1; try(tieSome, p) end
+    if M.showUntil and now >= (M.showAt or 0) then
+        M.showAt = now + 0.35
+        local l = p:K2_GetActorLocation()
+        try(showBoom, p, { X = l.X + math.random(-1500, 1500), Y = l.Y + math.random(-1500, 1500), Z = l.Z + math.random(2000, 3500) })
+        if now > M.showUntil then M.showUntil = nil end
+    end
+    if M.rainUntil and now >= (M.rainAt or 0) then
+        M.rainAt = now + 0.2
+        try(rainStep, p)
+        if now > M.rainUntil then
+            M.rainUntil = nil
+            later(45, function() if not M.rainUntil then dropRain(0) end end)
+        end
+    end
+end
+
+-- The game's own protection. Damage hooks come too late: by then the hit has already counted.
+local function protect(p)
+    local now = os.clock()
+    if S.god then
+        if now >= (M.godAt or 0) then
+            M.godAt = now + 2
+            p:GiveImmunityLevel(10.0)
+            pcall(function() p.HUDUI.ImmunityVignette:SetRenderOpacity(0.0) end) -- it colors the edge of the screen
+        end
+    elseif S.noFall and p.CharacterMovement.MovementMode == 3 and p.CharacterMovement.Velocity.Z < -900 then -- hurts from -1000 on
+        if p.DamageImmunity <= 0 or M.fallAt and now - M.fallAt > 0.3 and now - M.fallAt < 1 then
+            M.fallAt = now
+            p:GiveImmunityLevel(1.0)
+        end
+    end
+end
+M.off.god = function()
+    M.godAt = nil -- on again: protected at once
+    local p = M.body()
+    if not p then return end
+    pcall(function() p.HUDUI.ImmunityVignette:SetRenderOpacity(1.0) end)
+    if isHost(p) and not S.friendGod then p:GiveImmunityLevel(0.05) end
+end
+
+function M.player(p, pc)
+    local now = os.clock()
+
+    local gun = p.HoldingGun
+    if ok(gun) then
+        try(moreBullets, p, gun)
+        if M.fillGunAt and now >= M.fillGunAt and not p["SwitchingGun?"] then M.fillGunAt = nil; gun.BulletsLeft = gun.MagSize end
+    end
+    if S.aim then try(aimLock, p, pc) end
+    if S.magic then try(magicBullets, p, pc) else M.hits = 0 end
+    if S.reach then try(longReach, p, pc) end
+    if S.easy then try(easyMove, p, pc) end
+    try(fov, p, pc)
+    if S.third then startFrames(); if M.slowCamera then M.slowCamera() end end
+
+    -- where you last stood on solid ground, for getting out of walls
+    local cm = p.CharacterMovement
+    if not S.noclip and ok(cm) and cm.MovementMode == 1 then M.safe = num(p:K2_GetActorLocation()) end
+
+    local e, q = false, false
+    if S.grab or S.push then
+        local ek, qk = keyDown(pc, "E"), keyDown(pc, "Q")
+        e, q = ek and not M.wasE, qk and not M.wasQ
+        M.wasE, M.wasQ = ek, qk
+    end
+    if not isHost(p) then
+        if (e or q) then notify(HOST_ONLY) end
+        return
+    end
+    local threw = q and S.grab and M.held ~= nil
+    if S.grab then try(gravityGun, p, pc, e, q) end
+    if S.push and q and not threw then try(push, p, pc) end
+    if S.god or S.noFall then try(protect, p) end
+end
+
+function M.world()
+    local p = M.body()
+    if not p then return end
+    try(M.refreshFriends, p)
+    try(bright)
+    if not isHost(p) then return end
+    local now = os.clock()
+    if S.friendGod and now >= (M.friendGodAt or 0) then
+        M.friendGodAt = now + 2
+        each(PLAYERS, function(o) o:GiveImmunityLevel(10.0) end)
+    end
+    if S.friendAmmo and now >= (M.ammoAt or 0) then M.ammoAt = now + 8; try(friendsAmmo, p) end
+    if S.noAlarm then try(noAlarm) end
+    if S.noPolice then try(noPolice, p) end
+    if S.lasers then try(lasersOff) end
+    if S.staff then try(openAreas) end
+    if S.party then try(party) end
+    try(gravity)
+    try(peopleSize)
+end
+
+function M.forget()
+    M.todo, M.friends, M.downAt, M.enemies, M.lasers, M.areas, M.opened = {}, {}, {}, {}, {}, {}, {}
+    M.gravBase, M.sized, M.rain, M.dancers, M.lightBase, M.warned = {}, {}, {}, {}, {}, {}
+    M.vaultLasers, M.hits = {}, 0
+    for _, k in ipairs({ "chosen", "enemyAt", "aimAt", "aimKeep", "aimOff", "extraBullets", "fillGunAt", "policeAt", "tying", "tieAt",
+                         "gravityOn", "pushAt", "held", "showUntil", "showAt", "rainUntil", "rainAt", "danceAt", "dragSprint", "wasJump",
+                         "wasClick", "cam", "eyes", "fovOn", "brightOn", "gun", "safe", "fallAt", "policeBase", "policeTill", "wasE", "wasQ", "godAt", "friendGodAt", "ammoAt" }) do M[k] = nil end
+end
+M.forget()
+end -- more mods
+
 local RESTORE = {
     norecoil = { RecoilStrength = true, GunKickMultiplier = true, AddedSpread = true, Accuracy = true,
                  BurstMulitplier = true },
@@ -1919,9 +3183,10 @@ local function setToggle(key, value)
             restoreCDO(RESTORE[key])
         end
         if key == "noclip" then disableNoclip() end
-        if (key == "esp" or key == "lootEsp") and not (S.esp or S.lootEsp) then pcall(hideEsp) end
+        if Mods.off[key] then try(Mods.off[key]) end
+        if key:find("[eE]sp$") and not (S.esp or S.lootEsp or S.friendEsp or S.thingEsp) then pcall(hideEsp) end
     end
-    if key == "esp" or key == "lootEsp" then espNextScan = 0 end
+    if key:find("[eE]sp$") then espNextScan = 0 end
 end
 
 ---------------------------------------------------------------------------
@@ -1935,6 +3200,39 @@ local I = {
     rapid     = { kind = "toggle", label = "Rapid fire", desc = "Makes every gun full auto" },
     onehit    = { kind = "toggle", label = "One-hit kills" },
     reload    = { kind = "toggle", label = "Instant reload" },
+    boom      = { kind = "toggle", label = "Explosive bullets", desc = "Hurts civilians too, but not you and your friends. Sets off the alarm. Host only" },
+    boomAll   = { kind = "toggle", label = "Friends' guns too", desc = "Everyone in the lobby shoots explosions" },
+    boomIdx   = { kind = "choice", label = "Size", values = labelsOf(Boom.SIZES) },
+    noFall    = { kind = "toggle", label = "No fall damage", host = true, desc = "Only when you host or play alone" },
+    easy      = { kind = "toggle", label = "Nothing slows me down", desc = "Full speed while aiming, crouching, in barbed wire or dragging things" },
+    reach     = { kind = "toggle", label = "Long arms", desc = "Use and pick up things from 20 meters away, with empty hands" },
+    third     = { kind = "toggle", label = "Third person", desc = "See yourself from behind" },
+    zoom      = { kind = "toggle", label = "Zoom", hot = "Z", desc = "Hold Z" },
+    fovIdx    = { kind = "choice", label = "Field of view", values = Mods.FOVS },
+    brightIdx = { kind = "choice", label = "Brighter", values = labelsOf(Mods.BRIGHT), desc = "See in the dark. Takes the fog away too. Only you see it" },
+
+    aim        = { kind = "toggle", label = "Aim lock", desc = "While you hold aim, stays on the nearest head" },
+    magic      = { kind = "toggle", label = "Bullets can't miss", host = true, desc = "They hit the enemy closest to your crosshair. Host only" },
+    bulletsIdx = { kind = "choice", label = "Bullets", values = Mods.BULLETS, times = true, desc = "For every shot. Uses no extra ammo" },
+    gunIdx     = { kind = "choice", label = "Gun", values = Mods.gunNames },
+
+    friendEsp = { kind = "toggle", label = "Friends and their health", desc = "Shows who is down, at any distance" },
+    thingEsp  = { kind = "toggle", label = "Keycards, codes and vaults", desc = "Also scanners, power boxes and ringing guard phones" },
+    staff     = { kind = "toggle", label = "Walk in anywhere", host = true, desc = "Guards don't mind you in staff areas. A gun in your hand still scares them. Host only" },
+    lasers    = { kind = "toggle", label = "Lasers off", host = true, desc = "Casino, mansion, liquor store and harbour. Host only" },
+    noAlarm   = { kind = "toggle", label = "No alarm", host = true, desc = "Nobody can set it off. It stays gone until the next level. Host only" },
+    noPolice  = { kind = "toggle", label = "No police", host = true, desc = "Cops go away and no new ones come. Host only" },
+
+    friendGod  = { kind = "toggle", label = "Nobody gets hurt", host = true, desc = "God mode for the whole lobby. Host only" },
+    friendUp   = { kind = "toggle", label = "Friends get back up", host = true, desc = "Right after they go down. Host only" },
+    friendAmmo = { kind = "toggle", label = "Endless ammo for friends", host = true, desc = "Fills up their spare ammo every few seconds. Host only" },
+
+    gravIdx = { kind = "choice", label = "Gravity", values = labelsOf(Mods.GRAVITY), host = true, desc = "For the whole lobby. Host only" },
+    sizeIdx = { kind = "choice", label = "People", values = labelsOf(Mods.PEOPLE), host = true, desc = "Guards, cops and civilians. Host only" },
+    slowAim = { kind = "toggle", label = "Slow motion while I aim", host = true, desc = "Slows down everyone in the lobby. Host only" },
+    push    = { kind = "toggle", label = "Super push", hot = "Q", host = true, desc = "Q sends everyone in front of you flying. Host only" },
+    grab    = { kind = "toggle", label = "Gravity gun", hot = "E, Q", host = true, desc = "E picks up the person or thing you look at, Q throws it. Host only" },
+    party   = { kind = "toggle", label = "Dance party", host = true, desc = "Civilians and guards stop and dance. Host only" },
     noclip    = { kind = "toggle", label = "Noclip", hot = "F9", desc = "Space goes up, Ctrl goes down, Shift is faster" },
     multijump = { kind = "toggle", label = "Jump in mid-air" },
     speedIdx  = { kind = "choice", label = "Move speed", values = SPEEDS },
@@ -2012,8 +3310,26 @@ local function flip(it)
         return
     end
     setToggle(it.key, not S[it.key])
+    local p = it.host and S[it.key] and getPlayer()
+    if p and not isHost(p) then return notify("\"" .. it.label .. "\" only works when you host or play alone") end
     local msg = it.label .. (S[it.key] and " on" or " off")
     if UI.open then log(msg) else notify(msg) end -- in the window the checkbox already shows it
+end
+
+-- Pause key: everything back to normal, without a word on screen
+function Mods.panic()
+    Gui.want = false
+    if paused then Mods.panicLater = true; return end -- level is loading: right after that
+    for key, it in pairs(I) do
+        if it.store == S and it.kind == "toggle" and S[key] and key ~= "share" and key ~= "noclip" then try(setToggle, key, false) end
+    end
+    for _, key in ipairs({ "speedIdx", "jumpIdx", "lootIdx", "timeIdx", "fovIdx", "brightIdx", "bulletsIdx", "gravIdx", "sizeIdx" }) do
+        try(setChoice, I[key], key == "timeIdx" and 3 or 1)
+    end
+    if S.noclip then setToggle("noclip", false) end
+    try(Mods.stopShow)
+    toast = nil
+    log("everything off")
 end
 
 ---------------------------------------------------------------------------
@@ -2028,7 +3344,7 @@ end
 local GLYPHS = { 169, 178, 290, 433, 399, 604, 395, 150, 256, 256, 437, 493, 191, 205, 191, 272, 399, 245, 413, 391, 418, 403, 399, 329, 401, 399, 191, 191, 493, 493, 493, 385, 421, 399, 405, 394, 407, 293, 287, 398, 417, 205, 372, 404, 289, 531, 432, 399, 395, 399, 409, 395, 311, 403, 371, 574, 375, 352, 313, 256, 272, 256, 452, 402, 201, 353, 366, 347, 366, 349, 241, 366, 375, 192, 192, 364, 188, 572, 378, 358, 366, 366, 337, 354, 240, 376, 324, 532, 337, 378, 299, 265, 226, 265, 509 }
 do
     local W, H, HEAD = 940, 560, 56
-    local HEIGHT = { Player = 476, Stealth = 300, Heist = 452, Levels = 606, Items = 560, NPCs = 560, Money = 420, Settings = 440 } -- only as tall as the page needs
+    local HEIGHT = { Player = 526, Guns = 480, Stealth = 340, Heist = 606, Friends = 490, Fun = 396, Levels = 606, Items = 560, NPCs = 560, Money = 512, Settings = 440 } -- only as tall as the page needs
     local function rgb(r, g, b, a) return { R = r, G = g, B = b, A = a or 1.0 } end
     local C = {
         panel = rgb(0.0, 0.0, 0.0, 0.80), head = rgb(0.0, 0.0, 0.0, 0.55), btn = rgb(0.0, 0.0, 0.0, 0.75),
@@ -2036,7 +3352,7 @@ do
         text = rgb(0.72, 0.72, 0.72), dim = rgb(0.27, 0.27, 0.27),
         yellow = rgb(0.547, 0.499, 0.0), yellowLit = rgb(0.41, 0.375, 0.0), onYellow = rgb(1.0, 1.0, 1.0), -- the accent colour, see restyle
     }
-    local PAGES = { "Player", "Stealth", "Heist", "Levels", "Items", "NPCs", "Money", "Settings" }
+    local PAGES = { "Player", "Guns", "Stealth", "Heist", "Levels", "Items", "NPCs", "Friends", "Fun", "Money", "Settings" }
     Gui.page = 1
 
     -- apply colour, background and size from the settings
@@ -2274,22 +3590,42 @@ do
     local draw = {}
 
     function draw.Player()
-        heading(L, TOP, "Guns and health")
-        local y = checks(L, 400, TOP + 36, { "god", "autoRevive", "ammo", "norecoil", "rapid", "onehit", "reload" })
-        button(L, y + 12, 190, "Heal me", healSelf, { hot = "F1", desc = "Gets you back up if you're down" })
+        heading(L, TOP, "Health")
+        local y = checks(L, 400, TOP + 36, { "god", "autoRevive", "noFall" })
+        button(L, y + 4, 190, "Heal me", healSelf, { hot = "F1", desc = "Gets you back up if you're down" })
+
+        heading(L, TOP + 222, "View")
+        y = checks(L, 400, TOP + 258, { "third", "zoom" })
+        options(L, y + 4, I.fovIdx, 128)
+        options(L, y + 42, I.brightIdx, 128)
 
         heading(R, TOP, "Getting around")
-        y = checks(R, 412, TOP + 36, { "noclip", "multijump" })
+        y = checks(R, 412, TOP + 36, { "noclip", "multijump", "easy", "reach" })
         options(R, y + 4, I.speedIdx, 128)
         options(R, y + 42, I.jumpIdx, 128)
         button(R, y + 82, 260, "Teleport where I look", teleportCrosshair, { hot = "F3" })
     end
 
+    function draw.Guns()
+        heading(L, TOP, "Shooting")
+        local y = checks(L, 264, TOP + 36, { "ammo", "reload", "norecoil", "rapid", "onehit", "aim", "magic" })
+        options(L, y + 4, I.bulletsIdx, 80)
+
+        heading(344, TOP, "Explosions")
+        y = checks(344, 264, TOP + 36, { "boom", "boomAll" })
+        options(344, y + 4, I.boomIdx, 64)
+        button(336, y + 44, 264, "Blow up where I look", Boom.lookingAt)
+
+        heading(656, TOP, "A gun for this heist")
+        list(646, TOP + 20, 134, 26, I.gunIdx, 10, 4, 15)
+        button(646, TOP + 292, 272, "Give it to me", Mods.giveGun, { main = true, desc = "Replaces the one in your hand. You don't keep it. Host only" })
+    end
+
     function draw.Stealth()
         heading(L, TOP, "See through walls")
-        checks(L, 400, TOP + 36, { "esp", "lootEsp" })
+        checks(L, 400, TOP + 36, { "esp", "friendEsp", "lootEsp", "thingEsp" })
         heading(R, TOP, "Guards and cameras")
-        local y = checks(R, 412, TOP + 36, { "ghost", "freeze" })
+        local y = checks(R, 412, TOP + 36, { "ghost", "staff", "lasers", "freeze" })
         button(R, y + 4, 200, "Knock out cameras", empCameras, { desc = "They come back after 10 minutes" })
         button(R + 212, y + 4, 200, "Kill guards and cops", killEnemies)
     end
@@ -2299,16 +3635,66 @@ do
         local y = checks(L, 400, TOP + 36, { "lockpick", "drill", "hack" })
         button(L, y + 4, 194, "Unlock every door", unlockDoors)
         button(L + 206, y + 4, 194, "Open padlocks", unlockPadlocks, { desc = "Skips the ones wired to an alarm" })
+        button(L, y + 48, 194, "Open the vaults", Mods.openVaults, { desc = "And shutters, gates and container doors. Host only" })
 
-        heading(R, TOP, "Loot")
-        button(R, TOP + 24, 200, "Bring it all to me", lootMagnet)
-        button(R + 212, TOP + 24, 200, "Put it in the truck", secureAllLoot, { desc = "Counts towards your take" })
-        options(R, TOP + 88, I.lootIdx, 128)
+        heading(L, TOP + 254, "Loot")
+        button(L, TOP + 278, 194, "Bring it all to me", lootMagnet)
+        button(L + 206, TOP + 278, 194, "Put it in the truck", secureAllLoot, { desc = "Counts towards your take" })
+        options(L, TOP + 342, I.lootIdx, 128)
 
-        box(L, TOP + 222, W - 2 * L, 1, C.line)
-        options(L, TOP + 256, I.timeIdx, 112)
-        options(L, TOP + 296, I.fpsIdx, 112)
-        button(W - L - 220, TOP + 254, 220, "Win the heist", winHeist, { main = true, desc = "Everyone gets paid if you host, otherwise just you" })
+        heading(R, TOP, "Police")
+        y = checks(R, 412, TOP + 36, { "noAlarm", "noPolice" })
+        button(R, y + 4, 200, "Call the police", Mods.sendPolice, { desc = "Sets off the alarm and sends up to 30 cops. Host only" })
+
+        heading(R, TOP + 184, "Civilians")
+        button(R, TOP + 208, 200, "Tie everyone up", function() Mods.tie(true) end, { desc = "A guard who sees one still sets off the alarm. Host only" })
+        button(R + 212, TOP + 208, 200, "Let them go", function() Mods.tie(false) end)
+
+        box(L, TOP + 380, W - 2 * L, 1, C.line)
+        options(L, TOP + 414, I.timeIdx, 112)
+        options(L, TOP + 454, I.fpsIdx, 112)
+        button(W - L - 220, TOP + 412, 220, "Win the heist", winHeist, { main = true, desc = "Everyone gets paid if you host, otherwise just you" })
+    end
+
+    function draw.Friends()
+        heading(L, TOP, "In the lobby")
+        local l = Mods.friends
+        local rows = math.min(#l, 7) -- somebody joined or left: stay on the same button
+        if Gui.friendRows and Gui.focus > Gui.friendRows then Gui.focus = Gui.focus + rows - Gui.friendRows end
+        Gui.friendRows = rows
+        if #l == 0 then text(L, TOP + 34, "Nobody else is here", C.text) end
+        for i = 1, math.min(#l, 7) do
+            local f, y = l[i], TOP + 20 + (i - 1) * 34
+            local choose = function() Mods.chosen = f.id end
+            local here = stop(choose, choose)
+            local over = area(L - 10, y, 410, 34, choose) or here
+            local on = Mods.chosen == f.id
+            if on then outline(L - 10, y, 410, 34, here and C.yellow or C.white) elseif over then box(L - 10, y, 410, 34, C.line) end
+            text(L, y + 17, f.name, (on or over) and C.white or C.text)
+            text(L + 388, y + 17, (f.down and "down" or f.health .. " HP") .. ",  " .. f.dist .. " m", f.down and C.white or C.dim, 15, 1)
+        end
+        button(L - 10, TOP + 272, 200, "Go to them", Mods.goTo)
+        button(L + 200, TOP + 272, 200, "Bring them to me", Mods.bringOne, { desc = "Host only" })
+        button(L - 10, TOP + 316, 200, "Launch into the sky", Mods.launch, { desc = "They land safely. Host only" })
+
+        heading(R, TOP, "Everyone")
+        local y = checks(R, 412, TOP + 36, { "friendGod", "friendUp", "friendAmmo" })
+        button(R, y + 4, 200, "Bring everyone to me", Mods.bringAll, { desc = "Host only" })
+        button(R + 212, y + 4, 200, "Heal everyone", Mods.healAll, { desc = "Gets everyone up who is down. Host only" })
+    end
+
+    function draw.Fun()
+        heading(L, TOP, "Powers")
+        checks(L, 400, TOP + 36, { "push", "grab", "slowAim" })
+        heading(L, TOP + 162, "The world")
+        options(L, TOP + 198, I.gravIdx, 96)
+        options(L, TOP + 236, I.sizeIdx, 96)
+
+        heading(R, TOP, "Show")
+        local y = checks(R, 412, TOP + 36, { "party" })
+        button(R, y + 4, 200, "Fireworks", Mods.fireworks, { desc = "10 seconds above your head. Host only" })
+        button(R + 212, y + 4, 200, "Make it rain money", Mods.makeItRain, { desc = "Just for show, it's worth nothing. Host only" })
+        button(R, y + 48, 200, "Everybody jump", Mods.launchAll, { desc = "Guards, cops and civilians. Host only" })
     end
 
     -- part of a choice as a list; locked levels are dimmed and say why
@@ -2381,14 +3767,14 @@ do
         text(L + math.floor(measure(Gui.cash or "", 34)) + 22, TOP + 19, Gui.level or "", C.text, 20)
 
         heading(L, TOP + 76, "Add cash")
-        for i, v in ipairs({ 10000, 100000, 1000000 }) do
-            button(L + (i - 1) * 172, TOP + 96, 160, "$" .. commas(v), function() giveCash(v) end)
+        for i, v in ipairs({ 1000, 10000, 50000, 100000, 500000, 1000000, 10000000, 50000000, 100000000, 1000000000 }) do
+            button(L + (i - 1) % 5 * 172, TOP + 96 + (i - 1) // 5 * 46, 160, "$" .. commas(v), function() giveCash(v) end)
         end
-        heading(L, TOP + 162, "Add XP")
-        for i, v in ipairs({ 1000, 10000 }) do
-            button(L + (i - 1) * 172, TOP + 182, 160, commas(v) .. " XP", function() giveXP(v + 0.0) end)
+        heading(L, TOP + 208, "Add XP")
+        for i, v in ipairs({ 1000, 5000, 10000, 50000, 100000, 250000, 500000, 1000000, 5000000, 10000000 }) do
+            button(L + (i - 1) % 5 * 172, TOP + 228 + (i - 1) // 5 * 46, 160, commas(v) .. " XP", function() giveXP(v + 0.0) end)
         end
-        check(L, TOP + 256, 400, I.share)
+        check(L, TOP + 348, 400, I.share)
     end
 
     function draw.Settings()
@@ -2412,11 +3798,13 @@ do
             for k, v in pairs(Cfg.defaults) do if k ~= "fpsIdx" and k ~= "autoUpdate" then Cfg[k] = v end end
             Cfg.save(); Cfg.paintEsp(); Gui.restyle()
         end, { desc = "Puts the colors and sizes on this page back how they were" })
+        button(L + 206, TOP + 262, 194, "All cheats off", Mods.panic, { hot = "Pause", desc = "The Pause key does this at any time, without a trace on screen" })
     end
 
     local function drawAll(pc)
         nb, nt, hot, nav, hint = 0, 0, {}, {}, nil
         local h = HEIGHT[PAGES[Gui.page]]
+        if PAGES[Gui.page] ~= "Friends" then Gui.friendRows = nil end
         if Gui.parts.h ~= h then
             Gui.parts.slot:SetSize({ X = W + 0.0, Y = h + 0.0 })
             Gui.parts.catchSlot:SetSize({ X = W + 0.0, Y = h + 0.0 })
@@ -2425,11 +3813,11 @@ do
         box(0, 0, W, HEAD, C.head)
         local x = 18
         for i, name in ipairs(PAGES) do
-            local w = math.floor(measure(name, 22) + 32)
+            local w = math.floor(measure(name, 20) + 24)
             local over = area(x, 10, w, 36, function() Gui.page, Gui.focus = i, 1 end)
             if i == Gui.page then outline(x, 10, w, 36, C.white, 2) end
-            text(x + w / 2, 28, name, (i == Gui.page or over) and C.white or C.text, 22, 0.5)
-            x = x + w + 6
+            text(x + w / 2, 28, name, (i == Gui.page or over) and C.white or C.text, 20, 0.5)
+            x = x + w + 2
         end
         local over = area(W - 50, 10, 36, 36, function() Gui.want = false end)
         text(W - 32, 28, "X", over and C.white or C.text, 20, 0.5)
@@ -2639,6 +4027,8 @@ local function resetWorldRefs(reason)
     Squad.members, Squad.duels, Squad.fighting, Squad.aimable, Squad.waveWritten = {}, {}, {}, {}, nil
     Revive.forget()
     Levels.forget()
+    Boom.forget()
+    Mods.forget()
     UI.widget, UI.widgetAddr, UI.status, UI.statusSlot, UI.statusText = nil, nil, nil, nil, nil
     Gui.forget()
     UI.espLabels, UI.espBoxes = nil, nil
@@ -2721,7 +4111,8 @@ end
 
 local function activeList()
     local a = {}
-    for _, k in ipairs({ "god", "autoRevive", "ammo", "norecoil", "rapid", "onehit", "reload", "multijump", "noclip", "esp", "lootEsp", "ghost", "freeze", "lockpick", "drill", "hack" }) do
+    for _, k in ipairs({ "god", "autoRevive", "ammo", "norecoil", "rapid", "onehit", "reload", "boom", "aim", "magic", "noFall", "easy", "reach", "multijump", "noclip", "esp", "friendEsp", "lootEsp", "thingEsp", "ghost", "staff", "lasers", "noAlarm", "noPolice", "freeze",
+                          "lockpick", "drill", "hack", "friendGod", "friendUp", "friendAmmo", "push", "grab", "slowAim", "party" }) do
         if S[k] then a[#a + 1] = I[k].label end
     end
     for _, k in ipairs({ "speedIdx", "jumpIdx", "lootIdx", "timeIdx" }) do
@@ -2752,6 +4143,9 @@ local function refreshUI()
             notify("Version " .. OARCheatMenuBroken .. " didn't start, so this is the previous one")
         end
     end
+
+    -- heist pay on top of a full purse would tip the game's counter over into minus
+    pcall(function() local pc = getPC(); if pc.Cash > 2000000000 then addCash(2000000000 - pc.Cash) end end)
 
     -- only while the window is closed; the main menu has its own things in that corner
     local st, inHeist = "", getPlayer() ~= nil
@@ -2817,6 +4211,7 @@ local function gameTick()
         elseif os.clock() >= resumeAt then
             paused = false
             log("level ready - cheats active")
+            if Mods.panicLater then Mods.panicLater = nil; try(Mods.panic) end
             try(Levels.arrived, pc)
         end
         return
@@ -2826,17 +4221,26 @@ local function gameTick()
     if p then
         try(tickPlayer, p, pc)
         try(Revive.step, p, pc)
+        try(Boom.step, p, pc)
+        try(Mods.player, p, pc)
+        try(Mods.lobby, p)
         try(drawEsp, p, pc)
         try(Squad.tick, p)
     end
-    if TIMES[S.timeIdx] ~= appliedTime then
+    if not p then
+        local body = Mods.body(pc)
+        if body then try(Mods.lobby, body) end
+    end
+    local speed = TIMES[S.timeIdx] * Mods.timeFactor(p)
+    if speed ~= appliedTime then
         if not ok(GS) then GS = StaticFindObject("/Script/Engine.Default__GameplayStatics") end
-        if pcall(function() GS:SetGlobalTimeDilation(pc, TIMES[S.timeIdx]) end) then appliedTime = TIMES[S.timeIdx] end
+        if pcall(function() GS:SetGlobalTimeDilation(pc, speed) end) then appliedTime = speed end
     end
     Levels.stuck()
     if tickCount % 15 == 0 then
         try(Levels.step, pc)
         try(tickWorld)
+        try(Mods.world)
         pcall(ensureHooks)
     end
     if tickCount % 3 == 0 then try(refreshUI) end
@@ -2882,6 +4286,7 @@ bind(Key.F8, quick("ghost"))
 bind(Key.F9, quick("noclip"))
 bind(Key.F10, spawnSelected)
 bind(Key.F1, healSelf)
+bind(Key.PAUSE, Mods.panic, true)
 bind(Key.F2, quick("esp"))
 bind(Key.F3, teleportCrosshair)
 bind(Key.F4, Squad.spawn)

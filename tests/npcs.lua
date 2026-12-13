@@ -10,6 +10,7 @@ function print(s) LOG[#LOG+1]=s:gsub("\n","") end
 local clock=0; os.clock=function() return clock end
 local function fname(s) return {ToString=function() return s end} end
 FName=function(s) return s end; FText=function(s) return s end
+byClass={}
 local function obj(cls,props,methods)
   nextA=nextA+8; local a=nextA; local o=props or {}; local m=methods or {}
   m.IsValid=m.IsValid or function(s) return not rawget(s,"_dead") end
@@ -19,10 +20,10 @@ local function obj(cls,props,methods)
   isMock[o]=true; o._cls=cls
   setmetatable(o,{__index=function(t,k) if m[k] then return m[k] end
      if rt(k)=="string" and k:match("^[A-Z]") and not k:match("%?") then return nil end end})
-  world[#world+1]=o; return o end
+  if not rawget(o,"_dead") then world[#world+1]=o; local l=byClass[cls] or {}; byClass[cls]=l; l[#l+1]=o end; return o end
 function obj2(cls) local c={}; isMock[c]=true; return setmetatable(c,{__index={GetFName=function() return fname(cls) end,IsValid=function() return true end,GetAddress=function() return cls end,
   GetFullName=function() return "BlueprintGeneratedClass /Game/"..cls.."."..cls end,GetCDO=function() return nil end}}) end
-function FindAllOf(c) local r={} for _,o in ipairs(world) do if o._cls==c and not rawget(o,"_dead") then r[#r+1]=o end end return #r>0 and r or nil end
+function FindAllOf(c) local r={} for _,o in ipairs(byClass[c] or {}) do if not rawget(o,"_dead") then r[#r+1]=o end end return #r>0 and r or nil end
 function FindFirstOf(c) local r=FindAllOf(c); return r and r[1] or obj("none",{_dead=true}) end
 local W=setmetatable({},{__index=function(_,k) return function(...) return nil end end})
 MOUSE,DOWN={X=5,Y=5},false
@@ -97,7 +98,7 @@ function seen(label,exact,y) local best; for _,o in ipairs(world) do local t=raw
 function clickAt(x,y,hold) MOUSE={X=x,Y=y}; run1(); DOWN,PRESSED_ON_MENU=true,menuPanel()~=nil; for _=1,hold or 2 do run1() end; DOWN=false; run1() end
 function clickOn(o,dx) local x,y=absPos(o); if (o.slot.ax or 0)>0 then dx=0 end clickAt(x+(dx or 6),y+6) end
 function ensureOpen(v) if (menuPanel()~=nil)~=v then keys.INS(); run1(); run1(); run1() end assert((menuPanel()~=nil)==v,"menu did not "..(v and "open" or "close")) end
-TABS={"Player","Stealth","Heist","Levels","Items","NPCs","Money","Settings"}
+TABS={"Player","Guns","Stealth","Heist","Levels","Items","NPCs","Friends","Fun","Money","Settings"}
 function ensurePage(t) ensureOpen(true); clickOn((assert(seen(t,true),"tab missing "..t))); run1() end
 -- click something by its exact text on a page; with a row label, the option standing next to that label
 function pickOn(page,label,opt) ensurePage(page); local o=assert(seen(label,true),page.." has no "..label); if opt then o=assert(seen(opt,true,o.slot.py),label.." has no "..opt) end; clickOn(o); ensureOpen(false) end
