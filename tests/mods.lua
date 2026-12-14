@@ -38,7 +38,7 @@ _G.widget=widget; local widgetF=widget
 function StaticConstructObject(cls) return widgetF(cls.n) end
 truckItems={}
 local GSm=obj("GS",{}, {BeginDeferredActorSpawnFromClass=function(_,_,cls,tr) local a=obj("Money_base_C",{Value=1000,EXP=1,StaticMeshComponent=obj("smc",{}, {SetSimulatePhysics=W.x})},{GetAttachParentActor=function() return nil end}); return a end,
-  FinishSpawningActor=function(_,a) a.Value=math.floor(a.Value*1.01); truckItems[#truckItems+1]=a; truck.TotalTake=truck.TotalTake+a.Value end, SetGlobalTimeDilation=W.x})
+  FinishSpawningActor=function(_,a) a.Value=math.floor(a.Value*1.01); truckItems[#truckItems+1]=a; truck.TotalTake=truck.TotalTake+a.Value end, SetGlobalTimeDilation=W.x, GetGameState=function() return GSTATE end})
 local KSLm=obj("KSL",{}, {ExecuteConsoleCommand=function(_,_,c) cmds[#cmds+1]=c end})
 local WLLm=obj("WLL",{}, {GetMousePositionOnViewport=function() return {X=MOUSE.X,Y=MOUSE.Y} end,GetViewportSize=function() return {X=1920.0,Y=1080.0} end,GetViewportScale=function() return 1.0 end,ProjectWorldLocationToWidgetPosition=function() return false end})
 local WBLm=obj("WBL",{}, {SetInputMode_GameAndUIEx=function(_,pc) modes[#modes+1]="ui" end,SetInputMode_GameOnly=function(_,pc) modes[#modes+1]="game" end})
@@ -186,6 +186,101 @@ pickOn("Friends", "Nobody gets hurt"); meP.calls, friendP.calls = {}, {}; run(5)
 friendP.HoldingGun = obj("gunx"); pickOn("Friends", "Endless ammo for friends"); run(10); assert(friendP.ammoPacks == 2 and made[#made].owner == friendP and made[#made].loc.Z < -1000, "ammo " .. tostring(friendP.ammoPacks)); pickOn("Friends", "Endless ammo for friends")
 -- host only, and it says so
 HOST = false; n = did(f1, "ClientSetLocation"); pickOn("Friends", "Bring everyone to me"); assert(did(f1, "ClientSetLocation") == n and grep("Only works when you host")); pickOn("Friends", "Nobody gets hurt"); friendP.calls = {}; run(3); assert(#friendP.calls == 0 and grep("\"Nobody gets hurt\" only works")); pickOn("Friends", "Nobody gets hurt"); HOST = true
+
+-- WHO ELSE HAS THE MENU -------------------------------------------------------
+-- names go through the host like in the game: ServerChangeName on my controller changes my PlayerState for everybody
+local function arr(l) return { ForEach = function(_, fn) for i, e in ipairs(l) do fn(i, { get = function() return e end }) end end } end
+local function fstr(s) return { ToString = function() return s end } end
+local mine, bob, names, hostAnswers = me.PlayerState, friendP.PlayerState, {}, true
+with(me, { ServerChangeName = function(_, n) names[#names + 1] = n; if hostAnswers then mine.PlayerNamePrivate = fstr(n) end end })
+mine.PlayerNamePrivate = fstr("Zoë 😀"); GSTATE = obj("RobberGameState_C", { PlayerArray = arr({ mine }) })
+run(10); assert(#names == 0, "nobody here to see it"); ensurePage("Friends"); assert(seen("Nobody that I can see", true)); ensureOpen(false)
+GSTATE.PlayerArray = arr({ mine, bob }); run(2); assert(#names == 1 and names[1] == "Zoë 😀  ", "my sign"); run(20); assert(#names == 1, "keeps sending")
+ensurePage("Friends"); assert(seen("Nobody that I can see", true)); assert(not seen("has the menu,", false), "sees a menu that isn't there"); ensureOpen(false)
+-- Bob gets the menu: one message, shown in the list, his name without the spaces
+bob.PlayerNamePrivate = fstr("Bob  "); run(2); local told = 0; for _, l in ipairs(LOG) do if l:find("Bob has the menu too", 1, true) then told = told + 1 end end; assert(told == 1)
+run(10); told = 0; for _, l in ipairs(LOG) do if l:find("has the menu too", 1, true) then told = told + 1 end end; assert(told == 1, "says it again and again")
+ensurePage("Friends"); run(1); assert(seen("Bob", true) and seen("has the menu,  100 HP", false), "not marked in the list"); assert(not seen("Nobody that I can see", true)); ensureOpen(false)
+-- one space, spaces only, no name yet or a dead player: no menu, no trouble
+local sam, kim, gone = obj("ps", { PlayerNamePrivate = fstr("Sam ") }), obj("ps", { PlayerNamePrivate = fstr("") }), obj("ps", { PlayerNamePrivate = fstr("Gone  "), _dead = true }); local blank = obj("ps", { PlayerNamePrivate = fstr("  ") })
+GSTATE.PlayerArray = arr({ mine, bob, sam, kim, gone, blank }); run(2); assert(not grep("Sam has") and not grep("Gone has") and not grep("Player has"))
+-- in the lobby before a heist there's no body: names only, and it still works
+me.Pawn = nil; GSTATE.PlayerArray = arr({ mine, sam, obj("ps", { PlayerNamePrivate = fstr("Al\xC3\xA9x  ") }), obj("ps", { PlayerNamePrivate = fstr("Cleo  ") }) }); local f0 = friendP.PlayerState; preMap(); run(6)
+assert(grep("Al?x, Cleo have the menu too")); ensurePage("Friends"); assert(seen("Sam", true) and seen("Al?x, Cleo", true) and seen("has the menu", true)); clickOn((seen("Sam", true))); pickOn("Friends", "Go to them"); assert(grep("Not in a heist"))
+-- a long list is cut short
+local many = { mine }; for i = 1, 9 do many[#many + 1] = obj("ps", { PlayerNamePrivate = fstr("Somebody number " .. i .. "  ") }) end; GSTATE.PlayerArray = arr(many); run(2); ensurePage("Friends"); local o = assert(seen(" more", false), "long list"); assert(o.text:find("^Somebody number 1, .* and %d more$"), o.text); ensureOpen(false)
+-- a new level gives the name back without the sign: put on again. If the host doesn't answer, it gives up
+me.Pawn = meP; mine.PlayerNamePrivate = fstr("Zoë 😀"); GSTATE.PlayerArray = arr({ mine, bob }); names = {}; preMap(); run(6); assert(#names == 1, "sign after a new level " .. #names)
+hostAnswers = false; mine.PlayerNamePrivate = fstr("Zoë 😀"); names = {}; run(60); assert(#names == 5, "asks forever " .. #names); hostAnswers = true
+preMap(); run(6); assert(mine.PlayerNamePrivate:ToString() == "Zoë 😀  ")
+-- switched off: the name goes back and stays, also next time; the rest still works
+pickOn("Friends", "Let others see that I have it"); run(5); assert(mine.PlayerNamePrivate:ToString() == "Zoë 😀" and DISK["settings.txt"]:find("tellMenu = false")); names = {}; run(10); assert(#names == 0)
+ensurePage("Settings"); clickOn((seen("Back to normal", true))); run(5); assert(#names == 0 and DISK["settings.txt"]:find("tellMenu = false"), "reset shows it again"); ensurePage("Friends"); assert(seen("has the menu,  100 HP", false)); pickOn("Friends", "Let others see that I have it"); run(5); assert(mine.PlayerNamePrivate:ToString() == "Zoë 😀  ")
+-- at the security cameras a friend has no body: still listed, stays picked, and the buttons say why nothing happens
+friendP.PlayerState = nil; GSTATE.PlayerArray = arr({ mine, bob, sam }); run(2); ensurePage("Friends"); clickOn((assert(seen("Bob", true)))); ensureOpen(false); run(2); pickOn("Friends", "Go to them"); assert(grep("Can't reach them right now")); friendP.PlayerState = bob; run(2)
+meP.loc = v(0, 0); pickOn("Friends", "Go to them"); assert(grep("You're with Bob"), "picked friend got lost"); meP.loc = v(0, 0); ensurePage("Friends"); assert(seen("Sam", true) and seen("has the menu,  100 HP", false), "only half of the lobby"); ensureOpen(false)
+-- the list gets shorter under the keyboard: the next key must not press a button that moves somebody
+GSTATE.PlayerArray = arr({ mine, bob, sam, obj("ps", { PlayerNamePrivate = fstr("Tom") }) }); run(2); ensurePage("Friends"); for _ = 1, 3 do keys.DOWN_ARROW(); run1(); run1() end
+local moved = did(f1, "ClientSetLocation"); GSTATE.PlayerArray = arr({ mine, bob }); run(2); keys.RIGHT_ARROW(); run(1); assert(did(f1, "ClientSetLocation") == moved, "arrow key moved a friend"); ensureOpen(false)
+-- after the Pause key nothing pops up, until the window is opened again
+keys.PAUSE(); run(1); GSTATE.PlayerArray = arr({ mine, bob, obj("ps", { PlayerNamePrivate = fstr("Quinn  ") }) }); run(2); assert(not grep("Quinn has"), "pops up after the pause key"); ensurePage("Friends"); run(1.5); assert(seen("Bob, Quinn", true)); ensureOpen(false)
+GSTATE.PlayerArray = arr({ mine, bob, obj("ps", { PlayerNamePrivate = fstr("Rosa  ") }) }); run(2); assert(grep("Rosa has the menu too"))
+-- half an emoji at the end of my name is dropped; a name without anything in it is never sent
+mine.PlayerNamePrivate = fstr("Long name with a \xF0"); run(5); assert(mine.PlayerNamePrivate:ToString() == "Long name with a  ", "cut name"); mine.PlayerNamePrivate = fstr("    "); names = {}; pickOn("Friends", "Let others see that I have it"); run(10); assert(#names == 0, "sent an empty name"); pickOn("Friends", "Let others see that I have it"); mine.PlayerNamePrivate = fstr("Me")
+-- the answer takes a while: no second request before three seconds are over. Alone again, the sign stays
+hostAnswers = false; names = {}; run(2.5); assert(#names == 1, "impatient " .. #names); hostAnswers = true; run(4); assert(#names == 2 and names[2] == "Me  "); GSTATE.PlayerArray = arr({ mine }); run(5); assert(#names == 2 and mine.PlayerNamePrivate:ToString() == "Me  ")
+GSTATE.PlayerArray = arr({ mine, bob }); run(2); preMap(); run(0.5); ensureOpen(false); run(6)
+-- still loading: no game state, no own PlayerState
+GSTATE = nil; run(2); me.PlayerState = nil; run(2); me.PlayerState = mine; bob.PlayerNamePrivate = "Bob\1"; run(1)
+
+-- A FRIEND'S OPEN WINDOW ------------------------------------------------------
+local NB = "\xC2\xA0"
+local function tabSign(n) local r = "  "; for b = 3, 0, -1 do r = r .. ((n >> b) & 1 == 1 and NB or " ") end return r end
+local function myName() return mine.PlayerNamePrivate:ToString() end
+local function floating() local l = {}; for _, o in ipairs(FindAllOf("Border")) do if o.slot and o.visv == 3 and o.scale and o.panel == nil then l[#l + 1] = o end end return l end
+local function textsOn(o) local l = {}; for _, t in ipairs(FindAllOf("TextBlock")) do if t.slot and t.slot.parent.panel == o and t.text ~= "" then l[#l + 1] = t.text end end return "|" .. table.concat(l, "|") .. "|" end
+local wl, RY, BEHIND = oldS("WidgetLayoutLibrary"), 180, false
+with(wl, { ProjectWorldLocationToWidgetPosition = function(_, _, l, out) if l.X < 10 then return false end out.ScreenPosition = { X = math.floor(960.5 + l.Y * 1000 / l.X) + 0.0, Y = math.floor(540.5 - l.Z * 1000 / l.X) + 0.0 } return true end }) -- whole pixels, like the game
+with(friendP, { K2_GetActorRotation = function() return { Yaw = RY } end }); friendP.loc = v(500, 0, 0); YAW, PITCH = 0, 0
+-- mine: the others hear about the tab only while the window is open, and only if somebody is there. Bob hides his sign, he still sees mine
+mine.PlayerNamePrivate = fstr("Me"); bob.PlayerNamePrivate = fstr("Bob"); GSTATE = obj("RobberGameState_C", { PlayerArray = arr({ mine, bob }) }); run(2); assert(myName() == "Me  ")
+GSTATE.PlayerArray = arr({ mine }); ensurePage("Fun"); run(2); assert(myName() == "Me  ", "nobody to tell"); GSTATE.PlayerArray = arr({ mine, bob }); run(1); assert(myName() == "Me" .. tabSign(9), "tab of mine")
+ensurePage("Money"); run(0.5); assert(myName() == "Me" .. tabSign(10)); ensureOpen(false); run(0.5); assert(myName() == "Me  ", "still says open"); ensurePage("Player"); run(0.5); assert(myName() == "Me" .. tabSign(1)); keys.PAUSE(); run(0.6); assert(myName() == "Me  ")
+-- Bob opens his: it floats in front of him, as wide as 1.3 m there, with his tab on it
+assert(#floating() == 0); ensureOpen(true); ensureOpen(false); bob.PlayerNamePrivate = fstr("Bob" .. tabSign(2)); run(0.5); local fl = floating(); assert(#fl == 1, "floating " .. #fl)
+local k = 50 * 1000 / 430 / 50 * 130 / 940; assert(math.abs(fl[1].scale - k) < 0.002, "size " .. fl[1].scale); assert(math.abs(fl[1].slot.px + 940 * k / 2 - 960) < 1.1 and math.abs(fl[1].slot.py + 400 * k / 2 - (540 - 45 * 1000 / 430)) < 1.1, "place")
+local t = textsOn(fl[1]); assert(t:find("|Bob|", 1, true) and t:find("|Infinite ammo|", 1, true) and t:find("|Aim lock|", 1, true) and not t:find("God mode", 1, true), t)
+ensurePage("Friends"); run(0.6); assert(seen("menu open,  100 HP", false) and seen("Bob", true)); ensureOpen(false); local told = 0; for _, l in ipairs(LOG) do if l:find("Bob has the menu too", 1, true) then told = told + 1 end end; assert(told == 1, "announced again " .. told)
+-- every tab has something on it, no two look the same, and everything on it is really on that tab
+for i, name in ipairs(TABS) do bob.PlayerNamePrivate = fstr("Bob" .. tabSign(i)); ensurePage(name); run(0.5); local n = 0
+  for x in textsOn(floating()[1]):gmatch("[^|]+") do if x ~= "Bob" then n = n + 1; assert(seen(x, true), "\"" .. x .. "\" is not on " .. name) end end; assert(n >= 14, name .. " is empty") end ensureOpen(false)
+local look = {}; for i, name in ipairs(TABS) do bob.PlayerNamePrivate = fstr("Bob" .. tabSign(i)); run(0.5); local x = textsOn(floating()[1]); local _, c = x:gsub("|", ""); assert(c >= 1 + 11 + 1 + 3, name .. " is empty " .. x); assert(not look[x], name); look[x] = true end
+-- far away it's small, right in front of you never bigger than the real one; turned away, behind a wall, behind you, down, or gone: handled
+friendP.loc = v(4000, 0, 0); run(0.2); assert(math.abs(floating()[1].scale - 1000 / 3930 * 130 / 940) < 0.001); for _, d in ipairs({ 4070, 4200, 4290 }) do friendP.loc = v(d, 0, 0); run1(); local f = floating()[1]; assert(f and math.abs(f.scale - 1000 / (d - 70) * 130 / 940) < 0.0006, "blinks at " .. d) end friendP.loc = v(90, 0, 0); run(0.2); assert(floating()[1].scale == 0.6); friendP.loc = v(9000, 0, 0); run(0.2); assert(#floating() == 0, "dot on the screen"); friendP.loc = v(-500, 0, 0); run(0.2); assert(#floating() == 0, "behind me")
+friendP.loc = v(500, 0, 0); RY = 0; run(0.2); assert(math.abs(floating()[1].scale - 1000 / 570 * 130 / 940) < 0.001); RY = 180; walls[friendP] = true; run(0.5); assert(#floating() == 0, "through a wall"); walls[friendP] = nil; friendP["Downed?"] = true; run(0.5); assert(#floating() == 0); friendP["Downed?"] = false; run(0.5); assert(#floating() == 1)
+-- a tab this version doesn't know
+bob.PlayerNamePrivate = fstr("Bob" .. tabSign(15)); run(0.5); assert(#floating() == 0); bob.PlayerNamePrivate = fstr("Bob" .. tabSign(5)); run(0.5); assert(#floating() == 1)
+-- the Pause key hides it until I open my own window again; the switch hides it for good
+keys.PAUSE(); run(0.5); assert(#floating() == 0, "pause key"); ensureOpen(true); run(0.5); assert(#floating() == 1); pickOn("Friends", "Show their menu when it's open"); run(0.5); assert(#floating() == 0 and DISK["settings.txt"]:find("seeMenus = false")); pickOn("Friends", "Show their menu when it's open"); run(0.5); assert(#floating() == 1)
+-- I keep the sign to myself: still see his, but nobody sees mine
+pickOn("Friends", "Let others see that I have it"); run(4); ensurePage("Guns"); run(1); assert(myName() == "Me" and #floating() == 1); pickOn("Friends", "Let others see that I have it"); run(4); assert(myName() == "Me  ")
+-- he leaves, then the level changes while a window floats: nothing old is touched
+GSTATE.PlayerArray = arr({ mine }); run(0.5); assert(#floating() == 0); GSTATE.PlayerArray = arr({ mine, bob }); run(0.5); assert(#floating() == 1); do local at = friendP.K2_GetActorLocation; with(friendP, { K2_GetActorLocation = function(o) assert(not rawget(o, "_dead"), "touched somebody who left") return at(o) end }) end
+for _, t in ipairs({ 0, 0.1, 0.2 }) do run(t); friendP._dead = true; run(0.2); assert(#floating() == 0); friendP._dead = nil; run(0.5); assert(#floating() == 1) end 
+-- two at once: both stay when their order changes
+local f3 = player(0); f3.loc = v(500, 200, 0); with(f3, { K2_GetActorRotation = function() return { Yaw = 180 } end }); f3.PlayerState = obj("ps", { PlayerNamePrivate = fstr("Abe" .. tabSign(3)) })
+local function both() local x, y = floating()[1], floating()[2]; return x and y and (textsOn(x):find("|Bob|", 1, true) and textsOn(y):find("|Abe|", 1, true) or textsOn(x):find("|Abe|", 1, true) and textsOn(y):find("|Bob|", 1, true)) end
+GSTATE.PlayerArray = arr({ mine, bob, f3.PlayerState }); run(0.5); assert(both()); local l = byClass.PlayerCharacter_C; for i, o in ipairs(l) do if o == f3 then table.remove(l, i); table.insert(l, 1, f3) break end end; for _ = 1, 20 do run1(); assert(both(), "flickers") end
+f3._dead = true; run(0.1); assert(#floating() == 1); GSTATE.PlayerArray = arr({ mine, bob }); run(0.5)
+-- a level change while a window floats: the old widgets are gone, touching one would crash the game
+local function bury(list) for _, o in ipairs(list) do local boom = function() error("touched a deleted widget") end; with(o, { SetVisibility = boom, SetRenderScale = boom, SetText = boom, SetPosition = boom, SetSize = boom, SetColorAndOpacity = boom }); if o.slot then with(o.slot, { SetPosition = boom, SetSize = boom }) end o._dead = true end end
+local old = floating(); for _, t in ipairs(FindAllOf("TextBlock")) do if t.slot and t.slot.parent.panel == old[1] then old[#old + 1] = t end end; preMap(); bury(old); run(0.5); run(4.5)
+-- his window closed with the old level, his name says so a bit later. After that, or after a few seconds, it counts again
+assert(grep("level ready") and #floating() == 0, "window from the old level"); bob.PlayerNamePrivate = fstr("Bob" .. tabSign(6)); run(0.5); assert(#floating() == 1, "new tab"); bob.PlayerNamePrivate = fstr("Bob" .. tabSign(5)); run(6); assert(#floating() == 1, "never trusted again")
+-- the widget goes away in the middle of a level (the game clears the screen): same thing
+local uw = FindAllOf("UserWidget"); for _, w in ipairs(uw) do w._dead = true end; old = floating(); run(0.1); bury(old); run(4); assert(#floating() == 1, "not back")
+for _ = 1, 2 do for _, w in ipairs(FindAllOf("UserWidget")) do w._dead = true end; old = floating(); run(0.15); bury(old) end; run(1); assert(#floating() == 0); run(3); assert(#floating() == 1) -- twice within two seconds: there's nothing to draw on for a moment
+bob.PlayerNamePrivate = fstr("Bob"); run(0.5); assert(#floating() == 0); GSTATE = nil; bob.PlayerNamePrivate = "Bob\1"; friendP.loc = v(0, 0, 0); friendP.loc = v(130, 0, 20); RY = 0; meP.loc = v(0, 0); run(1)
 
 -- GUNS ----------------------------------------------------------------------
 pickOn("Guns", "Bullets", "4x"); run(0.3); assert(gun.BulletAmount == 4 and gun.AddedSpread == 3.0 and cdo.BulletAmount == 1); pickOn("Guns", "Bullets", "1x"); run(0.3); assert(gun.BulletAmount == 1 and gun.AddedSpread == 0.5, "bullets not back to normal")

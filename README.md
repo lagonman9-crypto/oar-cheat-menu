@@ -16,6 +16,7 @@ To get rid of it, run the setup again and press **Remove**.
 
 - Most cheats only work when you play alone or host the lobby. The host's game decides what happens.
 - Money and XP you share are saved for good, for everyone in the lobby. Only play with people who are fine with that. The most you can share in one heist is $100,000,000 and 1,000,000 XP.
+- The menu shows you who else in the lobby has it. While somebody has theirs open during a heist, it floats in front of them, with the tab they're on. It doesn't show what they have switched on. The other way round, they see yours. For that the menu puts a few spaces after your name in the game, which leaves a small gap in the chat. Switch either part off under **Friends**: *Let others see that I have it*, *Show their menu when it's open*. Your friends need version 1.3.0 or newer.
 - The **Pause** key turns everything off at once.
 - It can't give you Heist Coins. Those are on Steam's servers.
 - The level loader takes the whole lobby along. Maps that cost Heist Coins only load if you own them.

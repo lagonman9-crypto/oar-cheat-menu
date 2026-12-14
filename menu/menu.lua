@@ -17,7 +17,7 @@
     As a client in someone else's lobby most of them will be overridden by the host.
 ]]
 
-local VERSION = "1.2.0"
+local VERSION = "1.3.0"
 
 -- If a copy of this file fails halfway, the loader starts the previous version in the same Lua
 -- engine. Whatever the failed copy had already set up must go quiet then.
@@ -171,7 +171,7 @@ local GIFT_CASH_MAX, GIFT_XP_MAX = 100000000, 1000000  -- per heist; keeps every
 -- Your settings (Settings tab). Kept in settings.txt next to this script; delete it to start over.
 local Cfg = {
     defaults = { accent = 1, background = 2, size = 2, menuKey = 1, showList = true,
-                 enemyColor = 2, guardColor = 5, lootColor = 4, espBoxes = true, espRange = 4, fpsIdx = 4, autoUpdate = true },
+                 enemyColor = 2, guardColor = 5, lootColor = 4, espBoxes = true, espRange = 4, fpsIdx = 4, autoUpdate = true, tellMenu = true, seeMenus = true },
     colors = { -- for the menu: deep enough for white text to stay readable on them
         { R = 0.547, G = 0.499, B = 0.0 },  { R = 0.52, G = 0.02, B = 0.02 }, { R = 0.70, G = 0.20, B = 0.0 },
         { R = 0.03, G = 0.33, B = 0.05 },   { R = 0.02, G = 0.16, B = 0.62 }, { R = 0.22, G = 0.04, B = 0.55 },
@@ -2191,11 +2191,118 @@ end
 ---------------------------------------------------------------- friends
 local PLAYERS = Boom.PLAYERS
 
-local function friendName(o)
+-- Who else has the menu: the game shows everybody's name to everybody, so the name carries
+-- the sign. Two spaces at the end (a small gap in the chat), which work no matter who hosts.
+-- While the window is open, four more blanks follow: the number of the tab, written with two
+-- kinds of space that look the same (normal = 0, non-breaking = 1).
+local friendName
+do
+local SIGN, NB = "  ", "\xC2\xA0"
+
+local function fullName(ps)
     local n = ""
-    pcall(function() local s = o.PlayerState.PlayerNamePrivate; n = type(s) == "string" and s or s:ToString() end)
-    n = n:gsub("[^\32-\126]", "?"):sub(1, 20)
+    pcall(function() local s = ps.PlayerNamePrivate; n = type(s) == "string" and s or s:ToString() end)
+    return (n:gsub("\xF0$", "")) -- half an emoji: the game cuts names after 20 characters
+end
+
+-- a name without the blanks at the end, and those blanks
+local function split(n)
+    local i = #n
+    while i > 0 do
+        if n:sub(i, i) == " " then i = i - 1
+        elseif n:sub(i - 1, i) == NB then i = i - 2
+        else break end
+    end
+    return n:sub(1, i), n:sub(i + 1)
+end
+
+-- has the menu?, and the tab they have open
+local function read(n)
+    local bare, tail = split(n)
+    if bare == "" or tail:sub(1, 2) ~= SIGN then return false end
+    local tab, count = 0, 0
+    for c in tail:sub(3):gmatch("[\x20\xC2]\xA0?") do tab, count = tab * 2 + (c == NB and 1 or 0), count + 1 end
+    return true, count == 4 and tab > 0 and tab or nil
+end
+
+local function write(bare, tab)
+    local n = bare .. SIGN
+    if tab then for bit = 3, 0, -1 do n = n .. ((tab >> bit) & 1 == 1 and NB or " ") end end
+    return n
+end
+
+local function plainName(n) -- the game's font only has the basic letters
+    n = split(n):gsub("[\xC2-\xF4][\x80-\xBF]*", "?"):gsub("[^\32-\126]", "?"):sub(1, 20)
     return n:find("%S") and n or "Player"
+end
+
+function friendName(o) return plainName(fullName(o.PlayerState)) end
+
+-- three times a second, in heists and in the lobby before them
+M.met = {}
+function M.lookAround(pc)
+    if not ok(GS) then GS = StaticFindObject("/Script/Engine.Default__GameplayStatics") end
+    local mine, state, l, new = pc.PlayerState, GS:GetGameState(pc), {}, {}
+    if not ok(mine) or not ok(state) then M.people, M.floats = l, {}; return end
+    local me, first = addr(mine), not M.old
+    if first then M.old, M.oldTill = {}, os.clock() + 6 end
+    state.PlayerArray:ForEach(function(_, e)
+        pcall(function()
+            local ps = e:get()
+            if not ok(ps) or addr(ps) == me then return end
+            local n = fullName(ps)
+            if n == "" then return end -- still joining
+            local f, bare = { id = addr(ps), name = plainName(n) }, split(n)
+            f.menu, f.tab = read(n)
+            -- a new level closes everybody's window, but their names say so only a few seconds later
+            if first and f.tab then M.old[n] = true end
+            if M.old[n] and os.clock() < M.oldTill then f.tab = nil end
+            l[#l + 1] = f
+            if f.menu and not M.met[bare] then M.met[bare] = true; new[#new + 1] = f.name end
+        end)
+    end)
+    table.sort(l, function(a, b) return a.name < b.name or a.name == b.name and a.id < b.id end)
+    M.people = l
+    if #new > 0 and not M.quiet then notify(table.concat(new, ", ") .. (#new == 1 and " has the menu too" or " have the menu too")) end
+
+    -- whose window floats in front of them, see Gui.drawFloats
+    local byId, floats = {}, {}
+    for _, f in ipairs(l) do if f.tab then byId[f.id] = f end end
+    if Cfg.seeMenus and not M.quiet and next(byId) then
+        each(PLAYERS, function(o)
+            local ps = o.PlayerState
+            local f = ok(ps) and byId[addr(ps)]
+            if f and not o["Downed?"] and pc:LineOfSightTo(o, { X = 0.0, Y = 0.0, Z = 0.0 }, false) then
+                floats[#floats + 1] = { o = o, name = f.name, tab = f.tab }
+            end
+        end)
+    end
+    M.floats = floats
+
+    -- my own sign: put on once somebody is here to see it, taken off when switched off
+    local own, now = fullName(mine), os.clock()
+    local bare = split(own)
+    if bare == "" or not utf8.len(own) then return end -- still joining; the game throws you out for an empty name
+    local want = own
+    if not Cfg.tellMenu then
+        if read(own) then want = bare end
+    elseif #l > 0 then want = write(bare, UI.open and Gui.page or nil)
+    elseif read(own) then want = write(bare) end
+    if want ~= M.asked then M.asked, M.tellAt, M.tells = want, 0, 0 end
+    if own == want then M.tellAt, M.tells = 0, 0; return end
+    if now < M.tellAt or M.tells >= 5 then return end
+    M.tellAt, M.tells = now + 3, M.tells + 1
+    pc:ServerChangeName(want)
+end
+end
+
+-- everybody in the lobby; somebody at the security cameras or still loading only has a name
+function M.everyone()
+    local l, has = {}, {}
+    for _, f in ipairs(M.friends) do l[#l + 1] = f; has[f.id] = true end
+    for _, f in ipairs(M.people) do if not has[f.id] then l[#l + 1] = f end end
+    table.sort(l, function(a, b) return a.name < b.name or a.name == b.name and a.id < b.id end)
+    return l
 end
 
 local function eachFriend(p, fn)
@@ -2211,17 +2318,24 @@ function M.refreshFriends(p)
         l[#l + 1] = { id = addr(o.PlayerState), name = friendName(o), down = o["Downed?"] == true, health = math.floor(o.Health),
                       dist = math.floor(math.sqrt(dist2(me, at)) / 100) }
     end)
+    for _, f in ipairs(l) do
+        for _, o in ipairs(M.people) do if o.id == f.id then f.menu, f.tab = o.menu, o.tab end end
+    end
     table.sort(l, function(a, b) return a.name < b.name or a.name == b.name and a.id < b.id end)
     M.friends = l
     local there = false
-    for _, f in ipairs(l) do there = there or f.id == M.chosen end
+    for _, f in ipairs(M.everyone()) do there = there or f.id == M.chosen end
     if not there then M.chosen = l[1] and l[1].id or nil end
 end
 
 local function chosenFriend(p)
     local res
     eachFriend(p, function(o) if addr(o.PlayerState) == M.chosen then res = o end end)
-    if not res then notify(#M.friends == 0 and "Nobody else is here" or "Pick a friend first") end
+    if not res then
+        local known = false
+        for _, f in ipairs(M.people) do known = known or f.id == M.chosen end
+        notify(known and "Can't reach them right now, try again in a moment" or #M.everyone() == 0 and "Nobody else is here" or "Pick a friend first")
+    end
     return res
 end
 
@@ -3151,6 +3265,7 @@ function M.world()
 end
 
 function M.forget()
+    M.people, M.floats, M.asked, M.old = {}, {}, nil, nil
     M.todo, M.friends, M.downAt, M.enemies, M.lasers, M.areas, M.opened = {}, {}, {}, {}, {}, {}, {}
     M.gravBase, M.sized, M.rain, M.dancers, M.lightBase, M.warned = {}, {}, {}, {}, {}, {}
     M.vaultLasers, M.hits = {}, 0
@@ -3279,6 +3394,8 @@ for key, it in pairs({
     espBoxes   = { label = "Boxes around people" },
     autoUpdate = { label = "Update by itself", desc = "Looks for a newer version on GitHub when the game starts" },
     espRange   = { label = "See up to", values = Cfg.rangeNames },
+    tellMenu   = { label = "Let others see that I have it", desc = "Also which tab you have open. Puts a few spaces after your name that only the menu looks for" },
+    seeMenus   = { label = "Show their menu when it's open", desc = "Floats in front of them during a heist" },
 }) do
     it.key, it.store = key, Cfg
     I[key] = it
@@ -3328,6 +3445,7 @@ function Mods.panic()
     end
     if S.noclip then setToggle("noclip", false) end
     try(Mods.stopShow)
+    Mods.quiet = true
     toast = nil
     log("everything off")
 end
@@ -3416,6 +3534,7 @@ do
     end
 
     function Gui.forget() -- level is gone: drop everything without touching it
+        Gui.floats = nil
         Gui.parts, Gui.want, Gui.took, Gui.frozen, Gui.drag, Gui.down = nil, false, nil, nil, nil, false
         UI.open = false
     end
@@ -3658,9 +3777,10 @@ do
 
     function draw.Friends()
         heading(L, TOP, "In the lobby")
-        local l = Mods.friends
+        local l = Mods.everyone()
         local rows = math.min(#l, 7) -- somebody joined or left: stay on the same button
-        if Gui.friendRows and Gui.focus > Gui.friendRows then Gui.focus = Gui.focus + rows - Gui.friendRows end
+        if Gui.friendRows and Gui.focus > Gui.friendRows then Gui.focus = Gui.focus + rows - Gui.friendRows
+        elseif Gui.friendRows and Gui.focus > rows then Gui.focus = math.max(rows, 1) end
         Gui.friendRows = rows
         if #l == 0 then text(L, TOP + 34, "Nobody else is here", C.text) end
         for i = 1, math.min(#l, 7) do
@@ -3671,7 +3791,9 @@ do
             local on = Mods.chosen == f.id
             if on then outline(L - 10, y, 410, 34, here and C.yellow or C.white) elseif over then box(L - 10, y, 410, 34, C.line) end
             text(L, y + 17, f.name, (on or over) and C.white or C.text)
-            text(L + 388, y + 17, (f.down and "down" or f.health .. " HP") .. ",  " .. f.dist .. " m", f.down and C.white or C.dim, 15, 1)
+            local info = f.health and (f.down and "down" or f.health .. " HP") .. ",  " .. f.dist .. " m"
+            if f.menu then info = (f.tab and "menu open" or "has the menu") .. (info and ",  " .. info or "") end
+            if info then text(L + 388, y + 17, info, f.down and C.white or C.dim, 15, 1) end
         end
         button(L - 10, TOP + 272, 200, "Go to them", Mods.goTo)
         button(L + 200, TOP + 272, 200, "Bring them to me", Mods.bringOne, { desc = "Host only" })
@@ -3681,6 +3803,17 @@ do
         local y = checks(R, 412, TOP + 36, { "friendGod", "friendUp", "friendAmmo" })
         button(R, y + 4, 200, "Bring everyone to me", Mods.bringAll, { desc = "Host only" })
         button(R + 212, y + 4, 200, "Heal everyone", Mods.healAll, { desc = "Gets everyone up who is down. Host only" })
+
+        heading(R, TOP + 216, "Who else has the menu")
+        local names = {}
+        for _, f in ipairs(Mods.people) do if f.menu then names[#names + 1] = f.name end end
+        local str, n = table.concat(names, ", "), #names
+        while n > 1 and measure(str, 17) > 400 do
+            n = n - 1
+            str = table.concat(names, ", ", 1, n) .. " and " .. #names - n .. " more"
+        end
+        text(R, TOP + 248, n > 0 and str or "Nobody that I can see", n > 0 and C.white or C.text)
+        checks(R, 412, TOP + 284, { "tellMenu", "seeMenus" })
     end
 
     function draw.Fun()
@@ -3795,7 +3928,7 @@ do
 
         text(W - L, TOP + 279, "Version " .. VERSION .. (Gui.update and ", " .. Gui.update .. " starts next time" or ""), C.dim, 15, 1)
         button(L, TOP + 262, 190, "Back to normal", function()
-            for k, v in pairs(Cfg.defaults) do if k ~= "fpsIdx" and k ~= "autoUpdate" then Cfg[k] = v end end
+            for k, v in pairs(Cfg.defaults) do if k ~= "fpsIdx" and k ~= "autoUpdate" and k ~= "tellMenu" and k ~= "seeMenus" then Cfg[k] = v end end
             Cfg.save(); Cfg.paintEsp(); Gui.restyle()
         end, { desc = "Puts the colors and sizes on this page back how they were" })
         button(L + 206, TOP + 262, 194, "All cheats off", Mods.panic, { hot = "Pause", desc = "The Pause key does this at any time, without a trace on screen" })
@@ -3831,6 +3964,121 @@ do
         local P = Gui.parts
         for k = nb + 1, #P.boxes do show(P.boxes[k], false) end
         for k = nt + 1, #P.texts do show(P.texts[k], false) end
+    end
+
+    ---------------------------------------------------------------- a friend's open window
+    -- Floats in front of them: a picture of the window with the names of what's on that tab.
+    -- It doesn't say what they have switched on, because that isn't sent.
+    do
+        local FW, FH, WIDE = W, 400, 130.0 -- size of the picture, and how wide it is in the world (cm)
+        local ON_TAB = {
+            Player = { "god", "autoRevive", "noFall", "third", "zoom", "fovIdx", "noclip", "multijump", "easy", "reach", "speedIdx", "jumpIdx" },
+            Guns = { "ammo", "norecoil", "rapid", "onehit", "reload", "bulletsIdx", "boom", "aim", "magic" },
+            Stealth = { "esp", "friendEsp", "lootEsp", "thingEsp", "ghost", "staff", "lasers", "freeze" },
+            Heist = { "lockpick", "drill", "hack", "lootIdx", "noAlarm", "noPolice", "timeIdx" },
+            Friends = { "friendGod", "friendUp", "friendAmmo", "tellMenu", "seeMenus" },
+            Fun = { "push", "grab", "slowAim", "gravIdx", "sizeIdx", "party" },
+            Settings = { "accent", "background", "size", "menuKey", "showList", "enemyColor", "guardColor", "lootColor", "espRange", "espBoxes" },
+        }
+        local function linesOf(tab)
+            local l = {}
+            if ON_TAB[tab] then for _, k in ipairs(ON_TAB[tab]) do l[#l + 1] = I[k].label end
+            elseif tab == "Money" then l = { "Add cash", "Add XP", I.share.label }
+            else
+                local from = tab == "Levels" and I.levelIdx or tab == "Items" and I.spawnIdx or I.npcIdx
+                for i = 1, math.min(12, #from.values) do l[i] = shortName(from.values[i]) end
+            end
+            return l
+        end
+
+        function Gui.buildFloats(tree, canvas, construct, styleText)
+            Gui.floats = nil
+            local pool = {}
+            for n = 1, 3 do -- a lobby has four players
+                local panel = construct("/Script/UMG.Border", tree, "OARFloat")
+                panel:SetBrushColor(rgb(0.0, 0.0, 0.0, 0.80))
+                panel:SetPadding({ Left = 0.0, Top = 0.0, Right = 0.0, Bottom = 0.0 })
+                panel:SetVisibility(1)
+                panel:SetRenderTransformPivot({ X = 0.0, Y = 0.0 })
+                local slot = canvas:AddChildToCanvas(panel)
+                slot:SetAutoSize(false)
+                slot:SetSize({ X = FW + 0.0, Y = FH + 0.0 })
+                local inner = construct("/Script/UMG.CanvasPanel", tree, "OARFloatIn")
+                panel:SetContent(inner)
+                inner:SetVisibility(3)
+                local f = { panel = panel, slot = slot, vis = false, tabs = {}, lines = {} }
+                local function bar(x, y, w, h, color)
+                    local b = construct("/Script/UMG.Border", tree, "OARFloatBox")
+                    b:SetBrushColor(color)
+                    local s = inner:AddChildToCanvas(b)
+                    s:SetAutoSize(false)
+                    s:SetPosition({ X = x + 0.0, Y = y + 0.0 })
+                    s:SetSize({ X = w + 0.0, Y = h + 0.0 })
+                    b:SetVisibility(3)
+                    return s
+                end
+                local function label(x, cy, size, align, str, color)
+                    local t = construct("/Script/UMG.TextBlock", tree, "OARFloatText")
+                    styleText(t, size, true)
+                    local s = inner:AddChildToCanvas(t)
+                    s:SetAutoSize(true)
+                    s:SetAlignment({ X = align + 0.0, Y = 0.0 })
+                    s:SetPosition({ X = x + 0.0, Y = math.floor(cy - size * 0.8 + 0.5) + 0.0 })
+                    t:SetText(FText(str))
+                    t:SetColorAndOpacity({ SpecifiedColor = color, ColorUseRule = 0 })
+                    t:SetVisibility(3)
+                    return t
+                end
+                bar(0, 0, FW, HEAD, C.head)
+                f.mark = bar(18, 43, 60, 3, C.white) -- under the open tab
+                local x = 18
+                for i, name in ipairs(PAGES) do
+                    local w = math.floor(measure(name, 20) + 24)
+                    f.tabs[i] = { t = label(x + w / 2, 28, 20, 0.5, name, C.text), x = x, w = w }
+                    x = x + w + 2
+                end
+                f.who = label(L, HEAD + 36, 26, 0, "", C.white)
+                for i = 1, 12 do f.lines[i] = label(i <= 6 and L or R, HEAD + 84 + (i - 1) % 6 * 42, 22, 0, "", C.text) end
+                pool[n] = f
+            end
+            Gui.floats = pool
+        end
+
+        local function fill(f, name, tab)
+            if f.name ~= name then f.who:SetText(FText(name)); f.name = name end
+            if f.tab == tab then return end
+            if f.tab then f.tabs[f.tab].t:SetColorAndOpacity({ SpecifiedColor = C.text, ColorUseRule = 0 }) end
+            f.tabs[tab].t:SetColorAndOpacity({ SpecifiedColor = C.white, ColorUseRule = 0 })
+            f.mark:SetPosition({ X = f.tabs[tab].x + 0.0, Y = 43.0 })
+            f.mark:SetSize({ X = f.tabs[tab].w + 0.0, Y = 3.0 })
+            local l = linesOf(PAGES[tab])
+            for i, t in ipairs(f.lines) do t:SetText(FText(l[i] or "")) end
+            f.tab = tab
+        end
+
+        function Gui.drawFloats(pc)
+            if not Gui.floats then return end
+            local cam = #Mods.floats > 0 and pc.PlayerCameraManager
+            local side = cam and math.rad(cam:GetCameraRotation().Yaw + 90)
+            for i, f in ipairs(Gui.floats) do
+                local who, there = Mods.floats[i], false
+                if who and PAGES[who.tab] and ok(who.o) then
+                    local at, yaw = who.o:K2_GetActorLocation(), math.rad(who.o:K2_GetActorRotation().Yaw)
+                    at = { X = at.X + math.cos(yaw) * 70, Y = at.Y + math.sin(yaw) * 70, Z = at.Z + 45 }
+                    local x, y = project(pc, at)
+                    -- how big 5 metres are there, across the view (the game rounds to whole pixels)
+                    local x2 = x and project(pc, { X = at.X + math.cos(side) * 500, Y = at.Y + math.sin(side) * 500, Z = at.Z })
+                    local k = x2 and math.min(math.abs(x2 - x) / 500 * WIDE / FW, 0.6) or 0 -- never so big that it's in your way
+                    if k > 0.03 then
+                        there = true
+                        fill(f, who.name, who.tab)
+                        if f.k ~= k then f.panel:SetRenderScale({ X = k, Y = k }); f.k = k end
+                        f.slot:SetPosition({ X = x - FW * k / 2, Y = y - FH * k / 2 })
+                    end
+                end
+                if f.vis ~= there then f.panel:SetVisibility(there and 3 or 1); f.vis = there end
+            end
+        end
     end
 
     function Gui.key(dx, dy) -- arrow keys
@@ -3937,6 +4185,7 @@ do
 
     local function open(pc)
         UI.open, Gui.kbd, Gui.focus, Gui.down, Gui.drag = true, false, 1, true, nil
+        Mods.quiet = nil -- after the Pause key nothing pops up until now
         if not Gui.x then
             local sw, sh = screenSize(pc)
             Gui.x, Gui.y = math.floor((sw - W * Gui.scale) / 2), math.floor((sh - H * Gui.scale) / 2)
@@ -4087,6 +4336,8 @@ local function buildUI()
         espLabels[i] = { widget = t, slot = sl, vis = false }
     end
 
+    Gui.buildFloats(tree, canvas, construct, styleText)
+
     -- status line (top-left, always visible)
     local status = construct("/Script/UMG.TextBlock", tree, "OARStatus")
     styleText(status, 17)
@@ -4124,7 +4375,7 @@ end
 local function refreshUI()
     local alive = widgetAlive()
     if not alive or not UI.widget:IsInViewport() then
-        Gui.parts = nil
+        Gui.parts, Gui.floats = nil, nil
         if not alive then UI.widget, UI.widgetAddr = nil, nil end -- forget it, never touch it
         if os.clock() < UI.nextBuild then return end
         UI.nextBuild = os.clock() + 2.0
@@ -4243,6 +4494,8 @@ local function gameTick()
         try(Mods.world)
         pcall(ensureHooks)
     end
+    if tickCount % 10 == 0 then try(Mods.lookAround, pc) end
+    try(Gui.drawFloats, pc)
     if tickCount % 3 == 0 then try(refreshUI) end
     try(Gui.step, pc)
 end
